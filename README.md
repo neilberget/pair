@@ -210,7 +210,12 @@ target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
    a match. Stop if either session or claim is unexpected.
 3. Inspect the agent, project, time and budget. Approve on the
    starter, then on the joiner. Both commands stay in the foreground.
-   A failed setup requires fresh preparations and a new invitation.
+
+If a local configuration check fails before `Waiting for the other owner`,
+fix the files and retry while `pair status --pair ID` still says `prepared`.
+The original ten-minute deadline applies. Once a bridge starts waiting,
+a failed setup consumes its handle. Start again with fresh preparations
+and a new invitation.
 
 The relay sees room IDs, roles, timing and sizes. Noise encrypts messages
 between the bridges. This is a development test with no independent

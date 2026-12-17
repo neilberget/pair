@@ -214,9 +214,18 @@ pub(super) fn run(
         .and_then(|mut f| f.read_exact(&mut instance))
         .map_err(|e| e.to_string())?;
     let path = Path::new(path);
-    let socket = match transport {
-        Transport::Socket => Some(Socket::open(path, role)?),
-        _ => None,
+    // Resolve all local configuration once, before consuming the reservation.
+    // From the first prompt or network attempt onward, failures are terminal.
+    enum Endpoint {
+        Local(Socket),
+        Encrypted(loopback::Config),
+    }
+    let endpoint = match transport {
+        Transport::Socket => Endpoint::Local(Socket::open(path, role)?),
+        _ => Endpoint::Encrypted(
+            loopback::Config::load(path, transport, role)
+                .map_err(|e| format!("relay configuration: {e}"))?,
+        ),
     };
     // SAFETY: only this single-threaded foreground process installs the
     // handler. The handler performs just an atomic store.
@@ -243,10 +252,11 @@ pub(super) fn run(
         agreed_start: None,
     };
     out!("Waiting for the other owner.");
-    let result = match socket {
-        Some(socket) => bridge.serve(socket),
-        None => loopback::run(&mut bridge, path, transport)
-            .map_err(|e| format!("loopback stopped: {e}")),
+    let result = match endpoint {
+        Endpoint::Local(socket) => bridge.serve(socket),
+        Endpoint::Encrypted(config) => {
+            loopback::run(&mut bridge, config).map_err(|e| format!("encrypted bridge stopped: {e}"))
+        }
     };
     ch.update(|s| {
         s.close("bridge stopped");

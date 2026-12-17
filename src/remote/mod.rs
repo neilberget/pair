@@ -31,6 +31,7 @@ Use --loopback with the private directory created by pair-relay.
 For two computers, start on the relay computer. On the joiner, forward
 127.0.0.1:PORT to the relay over SSH and use --forwarded with a private
 directory containing only ca.der. Never copy create.key. See the README.
+After a configuration error retry only if pair status --pair ID says prepared.
 Verify the code in the join terminal, then approve in each owner terminal.
 Keep invitations and codes private. Never put them in commands or agent chat.
 For --socket stay on one computer. Use one absolute path in a private directory.

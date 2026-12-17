@@ -143,33 +143,42 @@ fn forwarded_requires_private_ca_only_and_a_local_port() {
     let other = a.home.join("other");
     let _wrong = Relay::bind(&other).unwrap();
     let dir = trust(&b, &other);
+    let id = prepare(&b, CODEX);
     let rejected = |path: &Path, port: &str, reason: &str| {
-        let mut screen = Screen::command(
-            &b,
-            &[
-                "remote",
-                "check",
-                "--forwarded",
-                path.to_str().unwrap(),
-                port,
-            ],
-        );
-        screen.exit(false);
-        assert!(screen.read().contains(reason));
+        let path = path.to_str().unwrap();
+        for args in [
+            &["remote", "check", "--forwarded", path, port][..],
+            &["remote", "join", &id, "--forwarded", path, port],
+        ] {
+            let mut screen = Screen::command(&b, args);
+            screen.exit(false);
+            let out = screen.read();
+            assert!(out.contains(reason), "{reason}");
+            assert!(!out.contains("Waiting for the other owner"));
+            assert!(!out.contains("Paste the invitation"));
+            assert!(b.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
+        }
     };
     rejected(&server.dir, &port, "only ca.der");
-    rejected(&dir, &port, "cannot verify");
+    rejected(Path::new("trust"), &port, "absolute path");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    rejected(&dir, &port, "private relay directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = b.home.join("link");
+    symlink(&dir, &link).unwrap();
+    rejected(&link.join(""), &port, "private relay directory");
     for invalid in ["0", "65536", "192.0.2.1:443", "https://example.org"] {
         rejected(&dir, invalid, "local forwarded port");
     }
     let ca = dir.join("ca.der");
+    fs::write(&ca, "broken").unwrap();
+    rejected(&dir, &port, "invalid ca.der");
     fs::set_permissions(&ca, fs::Permissions::from_mode(0o644)).unwrap();
     rejected(&dir, &port, "private relay configuration");
     fs::remove_file(&ca).unwrap();
     symlink(server.dir.join("ca.der"), &ca).unwrap();
-    rejected(&dir, &port, "forwarded relay configuration");
+    rejected(&dir, &port, "relay configuration");
 
-    let id = prepare(&b, CODEX);
     for (verb, extra) in [("start", &[][..]), ("join", &["--approve"][..])] {
         let args = [
             &[
@@ -188,4 +197,36 @@ fn forwarded_requires_private_ca_only_and_a_local_port() {
         assert!(!screen.read().contains("Paste the invitation"));
     }
     assert!(b.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
+}
+
+#[test]
+fn forwarded_check_is_stateless_but_a_failed_join_handshake_is_final() {
+    let (a, b) = (World::new(), World::new());
+    let server = Server::new(&a, |_| {});
+    let port = a.read("relay/port");
+    let other = b.home.join("other");
+    drop(Relay::bind(&other).unwrap());
+    let trust = trust(&b, &other);
+    let dir = trust.to_str().unwrap();
+    // The other port is closed. The live relay has a different CA.
+    for target in [&b.read("other/port"), &port] {
+        let mut check = Screen::command(&b, &["remote", "check", "--forwarded", dir, target]);
+        check.exit(false);
+        assert!(check.read().contains("cannot verify"));
+        assert!(!b.state().join("remote").exists());
+    }
+    let id = prepare(&b, CODEX);
+    let args = ["remote", "join", &id, "--forwarded", dir, &port];
+    let (_master, slave) = terminal();
+    let redirected = b.command(PLAIN, &args).stdin(slave).output().unwrap();
+    assert!(!redirected.status.success());
+    assert!(String::from_utf8_lossy(&redirected.stderr).contains("redirection"));
+    assert!(b.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
+    let mut join = Screen::command(&b, &args);
+    join.until("Paste the invitation");
+    join.answer(&format!("pair1.{}", "0".repeat(96)));
+    join.exit(false);
+    assert!(join.read().contains("TLS or WebSocket handshake failed"));
+    assert!(b.ok(CODEX, &["status", "--pair", &id]).contains("ended"));
+    drop(server);
 }

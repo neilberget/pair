@@ -7,7 +7,7 @@ use super::{
     terminal::{ask, check},
 };
 use crate::remote::protocol::{EXTENDED, INITIAL};
-use pair_wire::{Client, Key, Packet, Room, invalid, random};
+use pair_wire::{Client, Key, Packet, Room, Trust, invalid, random};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -22,9 +22,10 @@ use zeroize::Zeroizing;
 const SETUP: Duration = Duration::from_secs(state::PREPARE);
 const SHORT: Duration = Duration::from_secs(5);
 
-struct Config {
+pub(super) struct Config {
     port: u16,
-    ca: Vec<u8>,
+    trust: Trust,
+    create: Option<Zeroizing<Key>>,
 }
 
 fn file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
@@ -48,7 +49,9 @@ fn file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Config {
-    fn load(dir: &Path, transport: Transport) -> io::Result<Self> {
+    pub(super) fn load(dir: &Path, transport: Transport, role: Role) -> io::Result<Self> {
+        // A trailing slash would make symlink_metadata follow a directory link.
+        let dir = dir.components().as_path();
         let meta = fs::symlink_metadata(dir)?;
         // SAFETY: geteuid has no preconditions.
         if !dir.is_absolute()
@@ -66,7 +69,7 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .filter(|p| *p != 0)
                 .ok_or_else(invalid)?,
-            Transport::Forwarded(port) => {
+            Transport::Forwarded(port) if role == Role::Joiner => {
                 // Catch accidental copies of the starter's whole directory.
                 // Never open a creation key or take a destination from it.
                 for entry in fs::read_dir(dir)? {
@@ -78,23 +81,37 @@ impl Config {
                 }
                 port
             }
-            Transport::Socket => return Err(invalid()),
+            _ => return Err(invalid()),
+        };
+        let trust = Trust::from_der(file(dir, "ca.der")?)
+            .map_err(|_| io::Error::other("invalid ca.der"))?;
+        let create = match role {
+            Role::Starter => {
+                let bytes = Zeroizing::new(file(dir, "create.key")?);
+                let key = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| io::Error::other("invalid create.key"))?;
+                Some(Zeroizing::new(key))
+            }
+            Role::Joiner => None,
         };
         Ok(Self {
             port,
-            ca: file(dir, "ca.der")?,
+            trust,
+            create,
         })
     }
 
     fn connect(&self) -> io::Result<Client> {
-        pair_wire::connect(self.port, self.ca.clone())
+        self.trust.connect(self.port)
     }
 }
 
 // Exercise the same TLS and WebSocket upgrade as the bridge, then disconnect
 // without sending a routing packet, reserving a session or asking for a token.
 pub fn check_forward(dir: &str, port: u16) -> crate::Result {
-    let config = Config::load(Path::new(dir), Transport::Forwarded(port))
+    let config = Config::load(Path::new(dir), Transport::Forwarded(port), Role::Joiner)
         .map_err(|e| format!("forwarded relay configuration: {e}"))?;
     let mut ws = config.connect().map_err(|e| {
         format!(
@@ -410,18 +427,17 @@ impl Frames for Secure<'_, '_> {
     }
 }
 
-pub(super) fn run(bridge: &mut Bridge<'_>, dir: &Path, transport: Transport) -> io::Result<()> {
+pub(super) fn run(bridge: &mut Bridge<'_>, mut config: Config) -> io::Result<()> {
     let ch = bridge.ch;
-    let config = Config::load(dir, transport)?;
     out!("wss://localhost:{} · Ctrl-C stops.", config.port);
     let (room, secret, op) = match bridge.role {
         Role::Starter => {
             let room = random()?;
-            let credential = file(dir, "create.key")?.try_into().map_err(|_| invalid())?;
+            let credential = config.create.take().ok_or_else(invalid)?;
             (
                 room,
                 Zeroizing::new(random()?),
-                Packet::Create(room, credential),
+                Packet::Create(room, *credential),
             )
         }
         Role::Joiner => {
