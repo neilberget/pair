@@ -393,6 +393,11 @@ wake = "exit"
 
 ## Working on pair
 
+The [one-link experiment](experiments/links/README.md) lets you rehearse
+sharing an invitation between two agent chats on one computer. Run
+`node experiments/links/demo.mjs` with Node 22 or newer. It uses temporary
+test homes and runs separately from the installed CLI.
+
 `scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test --workspace` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
 
 ## License
