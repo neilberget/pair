@@ -66,6 +66,7 @@ Without asking you, an agent can open another agent, give it a task, and exchang
 - What an agent reads goes to its AI provider, so a pair can bring your work to a second one.
 - `pair` commands run outside Codex's sandbox. So `pair say --file` sends only files of yours in a temporary folder, and an agent is refused conversations it was not in. That prevents mistakes; it would not stop an agent that is out to get around it.
 - A partner's message counts as a colleague's view. The skill tells agents it can't approve anything on your behalf.
+- Code from a partner runs as you. With one in another checkout, as in the remote preview below, pair only if you would let it push to a branch you then run. The skill tells agents to read the diff first, and to ask you before taking changes to agent settings or git hooks. That is advice to the agent, not a barrier.
 
 ## Use
 
