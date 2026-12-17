@@ -5,12 +5,12 @@ mod noise;
 mod terminal;
 
 use super::{
-    Transport, preview,
+    preview,
     protocol::{Handoff, Report, Role, Update},
+    route::Route,
     state::{self, Channel, State, now},
 };
 use crate::{Result, agents, store::at};
-pub(super) use loopback::check_forward;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -25,6 +25,7 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
+pub(super) use terminal::choose;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: libc::c_int) {
@@ -100,6 +101,17 @@ fn recoverable(e: &io::Error) -> bool {
             | ErrorKind::WouldBlock
             | ErrorKind::ConnectionAborted
     )
+}
+
+pub(super) enum Transport<'a> {
+    Socket(&'a str),
+    Encrypted(Route),
+}
+
+// Complete local setup before consuming the exact preparation the owner saw.
+enum Ready {
+    Socket(Socket),
+    Encrypted(Route, Option<zeroize::Zeroizing<pair_wire::Key>>),
 }
 
 struct Socket {
@@ -196,13 +208,7 @@ struct Bridge<'a> {
     agreed_start: Option<u64>,
 }
 
-pub(super) fn run(
-    ch: &Channel,
-    role: Role,
-    path: &str,
-    transport: Transport,
-    prepared: &State,
-) -> Result {
+pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: &State) -> Result {
     let _lifetime = ch.exclusive("bridge")?.ok_or("bridge already running")?;
     let agent = agents::named(&prepared.agent)?;
     let (push, home) = state::push_config(&agent)?;
@@ -213,19 +219,14 @@ pub(super) fn run(
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut instance))
         .map_err(|e| e.to_string())?;
-    let path = Path::new(path);
-    // Resolve all local configuration once, before consuming the reservation.
-    // From the first prompt or network attempt onward, failures are terminal.
-    enum Endpoint {
-        Local(Socket),
-        Encrypted(loopback::Config),
-    }
-    let endpoint = match transport {
-        Transport::Socket => Endpoint::Local(Socket::open(path, role)?),
-        _ => Endpoint::Encrypted(
-            loopback::Config::load(path, transport, role)
-                .map_err(|e| format!("relay configuration: {e}"))?,
-        ),
+    let transport = match transport {
+        Transport::Socket(path) => Ready::Socket(Socket::open(Path::new(path), role)?),
+        Transport::Encrypted(route) => {
+            let key = (role == Role::Starter)
+                .then(|| route.credential())
+                .transpose()?;
+            Ready::Encrypted(route, key)
+        }
     };
     // SAFETY: only this single-threaded foreground process installs the
     // handler. The handler performs just an atomic store.
@@ -252,11 +253,10 @@ pub(super) fn run(
         agreed_start: None,
     };
     out!("Waiting for the other owner.");
-    let result = match endpoint {
-        Endpoint::Local(socket) => bridge.serve(socket),
-        Endpoint::Encrypted(config) => {
-            loopback::run(&mut bridge, config).map_err(|e| format!("encrypted bridge stopped: {e}"))
-        }
+    let result = match transport {
+        Ready::Socket(socket) => bridge.serve(socket),
+        Ready::Encrypted(route, key) => loopback::run(&mut bridge, route, key)
+            .map_err(|e| format!("encrypted bridge stopped: {e}")),
     };
     ch.update(|s| {
         s.close("bridge stopped");
@@ -615,7 +615,7 @@ impl Bridge<'_> {
                 return Handoff::Failed;
             }
         };
-        let timeout = Duration::from_secs(if self.agreed_start.is_some() { 5 } else { 2 });
+        let mut timeout = Duration::from_secs(if self.agreed_start.is_some() { 5 } else { 2 });
         let start = Instant::now();
         let mut checked = start;
         let reason = loop {
@@ -638,15 +638,25 @@ impl Bridge<'_> {
                 break "timed out";
             }
             if !end_notice && checked.elapsed() >= TICK {
-                if self.stopped().unwrap_or(true) {
-                    break "bridge stopped";
+                let state = match self.current() {
+                    Ok(s) if s.ended.is_none() => s,
+                    _ => break "bridge stopped",
+                };
+                // A prior wake may have used five seconds before the peer
+                // learned of finish. Leave time for final receipts and close,
+                // even if finish arrived while this command was running.
+                if state.chat.finishing {
+                    timeout = Duration::from_secs(2);
                 }
                 checked = Instant::now();
             }
             sleep(Duration::from_millis(15));
         };
         let _ = child.kill();
-        let _ = child.wait();
+        // The queue may have exited successfully since the last try_wait.
+        if child.wait().is_ok_and(|status| status.success()) {
+            return Handoff::Queued;
+        }
         // The tool may already have enqueued the preview. Keep the
         // original persisted intent so it will never be attempted again.
         out!(

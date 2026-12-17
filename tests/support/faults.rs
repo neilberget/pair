@@ -414,6 +414,45 @@ exec sleep 30"#,
 }
 
 #[test]
+fn finishing_drains_the_last_message_even_if_two_queue_calls_hang() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+case "$*" in
+    *first*) while [ ! -f "$HOME/release" ]; do sleep 0.02; done ;;
+    *"ended · finished"*) exit 0 ;;
+    *) exec sleep 30 ;;
+esac"#,
+    );
+    // Hold the first wake until a busy send earns the joiner a readiness notice.
+    let first = submit(&t.a, CLAUDE, &t.x, "first");
+    wait(|| t.b.read("codex-calls").contains("first"));
+    let mine = submit(&t.b, CODEX, &t.y, "mine");
+    wait(|| snapshot(&t.b, &t.y)["chat"]["pending"].is_object());
+    assert_ne!(t.b.run(CODEX, &["say", "--pair", &t.y, "refused"]).code, 0);
+    fs::write(t.b.home.join("release"), "").unwrap();
+    for send in [first, mine] {
+        assert!(send.wait_with_output().unwrap().status.success());
+    }
+    wait(|| t.b.read("codex-calls").contains("Ready to send again."));
+
+    // Neither the notice nor the last message's wake returns. Two full
+    // five-second waits would exhaust the starter's entire finish window.
+    let last = submit(&t.a, CLAUDE, &t.x, MARKER);
+    wait(|| snapshot(&t.a, &t.x)["chat"]["pending"].is_object());
+    t.a.ok(CLAUDE, &["end", "--pair", &t.x]);
+    assert!(last.wait_with_output().unwrap().status.success());
+    t.finished();
+    for (w, who, id) in [(&t.a, CLAUDE, &t.x), (&t.b, CODEX, &t.y)] {
+        let log = w.ok(who, &["log", "--pair", id]);
+        assert_eq!(log.matches(MARKER).count(), 1);
+        assert!(log.contains("peer-stored · handoff unconfirmed"), "{log}");
+    }
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+}
+
+#[test]
 fn interrupt_preempts_a_running_push() {
     let mut t = Trial::active(|_| {});
     t.b.script(

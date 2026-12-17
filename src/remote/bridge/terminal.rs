@@ -29,11 +29,28 @@ impl Drop for Settings {
 
 pub fn ask(
     ch: &Channel,
-    mut ws: Option<&mut Client>,
+    ws: Option<&mut Client>,
     prompt: &str,
     hide: bool,
 ) -> io::Result<Zeroizing<String>> {
-    check(ch)?;
+    read_line(ws, prompt, hide, || check(ch))
+}
+
+// Selection happens before a channel is claimed. Use the same unbuffered
+// terminal input and discard typed-ahead lines here too.
+pub fn choose(prompt: &str) -> crate::Result<String> {
+    read_line(None, prompt, false, || Ok(()))
+        .map(|line| line.to_string())
+        .map_err(|e| e.to_string())
+}
+
+fn read_line(
+    mut ws: Option<&mut Client>,
+    prompt: &str,
+    hide: bool,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Zeroizing<String>> {
+    check()?;
     let mut old = std::mem::MaybeUninit::uninit();
     // SAFETY: tcgetattr initializes the whole structure on success.
     if unsafe { libc::tcgetattr(0, old.as_mut_ptr()) } != 0 {
@@ -59,7 +76,7 @@ pub fn ask(
     out.flush()?;
     let mut bytes = Zeroizing::new([0u8; 128]);
     loop {
-        check(ch)?;
+        check()?;
         let mut p = libc::pollfd {
             fd: 0,
             events: libc::POLLIN,
@@ -80,7 +97,7 @@ pub fn ask(
                 return Err(io::Error::other("expected one short line"));
             }
             drop(restore);
-            check(ch)?;
+            check()?;
             let line =
                 std::str::from_utf8(&bytes[..n as usize - 1]).map_err(|_| pair_wire::invalid())?;
             return Ok(Zeroizing::new(line.to_owned()));

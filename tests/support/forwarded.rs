@@ -5,6 +5,7 @@ use std::{
     io,
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     os::unix::fs::{DirBuilderExt, symlink},
+    sync::atomic::AtomicU16,
 };
 
 struct Pipe {
@@ -19,7 +20,10 @@ impl Pipe {
             client = listener.accept().ok();
             client.is_some()
         });
-        let (client, _) = client.unwrap();
+        Self::open(client.unwrap().0, relay)
+    }
+
+    fn open(client: TcpStream, relay: u16) -> Self {
         client.set_nonblocking(false).unwrap();
         let server = TcpStream::connect((Ipv4Addr::LOCALHOST, relay)).unwrap();
         let copy = |from: &TcpStream, to: &TcpStream| {
@@ -38,6 +42,28 @@ impl Pipe {
     }
 }
 
+// Keep the same forwarded port for checks, preflights and both conversations.
+// Let the clients decide how many TLS connections they need.
+fn with_forward(relay: u16, run: impl FnOnce(&str, &AtomicU16) + Send) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let target = AtomicU16::new(relay);
+    thread::scope(|scope| {
+        let test = scope.spawn(|| run(&port, &target));
+        let mut pipes = Vec::new();
+        while !test.is_finished() {
+            match listener.accept() {
+                Ok((client, _)) => pipes.push(Pipe::open(client, target.load(Ordering::Relaxed))),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("forward: {e}"),
+            }
+        }
+    });
+}
+
 impl Drop for Pipe {
     fn drop(&mut self) {
         for stream in &self.ends {
@@ -54,6 +80,148 @@ fn trust(w: &World, dir: &Path) -> PathBuf {
     fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
     fs::copy(dir.join("ca.der"), join.join("ca.der")).unwrap();
     join
+}
+
+fn saved_trial(a: World, b: World, server: Server, ids: Option<(String, String)>) -> Trial {
+    let explicit = ids.is_some();
+    let (x, y) = ids.unwrap_or_else(|| (prepare(&a, CLAUDE), prepare(&b, CODEX)));
+    let open = |w: &World, verb: &str, id: &str| {
+        if explicit {
+            Screen::command(w, &["remote", verb, id, "--via", "desk"])
+        } else {
+            Screen::command(w, &["remote", verb, "--via", "desk"])
+        }
+    };
+    let mut left = open(&a, "start", &x);
+    let mut right = open(&b, "join", &y);
+    let token = left.invitation();
+    right.until("Paste the invitation");
+    for (screen, id, session) in [(&mut left, &x, "claude-1"), (&mut right, &y, "thread-1")] {
+        let out = screen.read();
+        assert!(out.contains(id) && out.contains(session) && out.contains("desk"));
+    }
+    Trial {
+        left,
+        right,
+        server,
+        a,
+        b,
+        x,
+        y,
+        token,
+    }
+}
+
+#[test]
+fn saved_routes_pair_twice_with_fresh_preparations_and_both_approvals() {
+    let (a, b) = (World::new(), World::new());
+    let rooms = Arc::new(AtomicU32::new(0));
+    let seen = rooms.clone();
+    let server = Server::new(&a, move |p| {
+        if matches!(p, Packet::Create(..) | Packet::Join(..)) {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let relay = a.read("relay/port").parse().unwrap();
+    let trust = trust(&b, &server.dir);
+    with_forward(relay, |port, _| {
+        let local = server.dir.to_str().unwrap();
+        let dir = trust.to_str().unwrap();
+        for (w, args) in [
+            (&a, &["remote", "save", "desk", "--loopback", local][..]),
+            (&b, &["remote", "save", "desk", "--forwarded", dir, port]),
+        ] {
+            assert!(Screen::complete(w, args, true).contains("Verified"));
+            assert!(
+                Screen::complete(w, &["remote", "check", "--via", "desk"], true)
+                    .contains("Verified")
+            );
+            assert!(!w.state().join("remote").exists());
+        }
+        assert_eq!(rooms.load(Ordering::Relaxed), 0);
+        let mut first = saved_trial(a, b, server, None);
+        let log = first.exchange_and_finish("first task");
+        for (w, verb) in [(&first.a, "start"), (&first.b, "join")] {
+            let out = Screen::complete(w, &["remote", verb, "--via", "desk"], false);
+            assert!(out.contains("prepare"));
+        }
+
+        // Reset only the fake queue recorder so blocked() detects any early wake.
+        fs::remove_file(first.b.home.join("codex-calls")).unwrap();
+        let mut second = saved_trial(first.a, first.b, first.server, None);
+        assert_ne!(first.x, second.x);
+        assert_ne!(first.y, second.y);
+        assert!(first.token != second.token);
+        assert!(
+            !second
+                .exchange_and_finish("second task")
+                .contains("first task")
+        );
+        assert!(first.left.code() != second.left.code());
+        assert_eq!(log, second.a.ok(CLAUDE, &["log", "--pair", &first.x]));
+        assert_eq!(log, second.b.ok(CODEX, &["log", "--pair", &first.y]));
+        assert_eq!(rooms.load(Ordering::Relaxed), 4);
+        assert_eq!(fs::read_dir(trust).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn saved_forward_rechecks_the_files_and_the_live_relay_before_claiming() {
+    let (a, b, other) = (World::new(), World::new(), World::new());
+    let server = Server::new(&a, |_| {});
+    let wrong = Server::new(&other, |_| {});
+    let relay = a.read("relay/port").parse().unwrap();
+    let trust = trust(&b, &server.dir);
+    let ca = trust.join("ca.der");
+    with_forward(relay, |port, target| {
+        let local = server.dir.to_str().unwrap();
+        let save = [
+            "remote",
+            "save",
+            "desk",
+            "--forwarded",
+            trust.to_str().unwrap(),
+            port,
+        ];
+        let check = ["remote", "check", "--via", "desk"];
+        let join = ["remote", "join", "--via", "desk"];
+        Screen::complete(&a, &["remote", "save", "desk", "--loopback", local], true);
+        fs::copy(wrong.dir.join("ca.der"), &ca).unwrap();
+        assert!(Screen::complete(&b, &save, false).contains("cannot verify"));
+        fs::copy(server.dir.join("ca.der"), &ca).unwrap();
+        Screen::complete(&b, &check, false);
+        Screen::complete(&b, &save, true);
+        let (x, y) = (prepare(&a, CLAUDE), prepare(&b, CODEX));
+        for args in [
+            &["remote", "start", "--via", "desk"][..],
+            &["remote", "start", &y, "--via", "desk"],
+        ] {
+            assert!(Screen::complete(&b, args, false).contains("can only join"));
+        }
+        Screen::complete(&b, &["remote", "join", "--via", "desk", "--approve"], false);
+
+        // Replace only the on-disk CA, then point the same tunnel at a
+        // different live relay with the original trust files intact.
+        fs::copy(wrong.dir.join("ca.der"), &ca).unwrap();
+        for args in [&check, &join] {
+            assert!(Screen::complete(&b, args, false).contains("changed"));
+        }
+        fs::copy(server.dir.join("ca.der"), &ca).unwrap();
+        target.store(other.read("relay/port").parse().unwrap(), Ordering::Relaxed);
+        for args in [&check, &join] {
+            assert!(Screen::complete(&b, args, false).contains("cannot verify"));
+        }
+        assert!(b.ok(CODEX, &["status", "--pair", &y]).contains("prepared"));
+
+        // Explicit handles disambiguate two preparations in each home.
+        target.store(relay, Ordering::Relaxed);
+        let (u, v) = (prepare(&a, GROK), prepare(&b, GROK));
+        let mut t = saved_trial(a, b, server, Some((x, y)));
+        t.exchange_and_finish("after repair");
+        for (w, id) in [(&t.a, &u), (&t.b, &v)] {
+            assert!(w.ok(GROK, &["status", "--pair", id]).contains("prepared"));
+        }
+    });
 }
 
 #[test]
@@ -87,11 +255,10 @@ fn forwarded_check_join_outage_and_recovery() {
     let mut left = Screen::open(&a, "start", &x, &server.dir);
     let mut right = Screen::command(&b, &["remote", "join", &y, "--forwarded", dir, &port]);
     let token = left.invitation();
-    assert!(
-        right
-            .until("Paste the invitation")
-            .contains(&format!("--forwarded {dir:?} {port}"))
-    );
+    assert!(right.until("Paste the invitation").contains(&format!(
+        "--forwarded {:?} · wss://localhost:{port}",
+        trust.canonicalize().unwrap()
+    )));
     let mut t = Trial {
         left,
         right,

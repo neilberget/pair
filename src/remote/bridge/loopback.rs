@@ -1,19 +1,16 @@
 //! Both direct and forwarded connections dial only IPv4 loopback. The relay
 //! is never an authority on identity, agreement, conversation or finish.
 use super::{
-    Bridge, Channel, Frame, Frames, Role, Transport,
+    Bridge, Channel, Frame, Frames, Role, Route,
     noise::Secure,
     state::{self, now},
     terminal::{ask, check},
 };
 use crate::remote::protocol::{EXTENDED, INITIAL};
-use pair_wire::{Client, Key, Packet, Room, Trust, invalid, random};
+use pair_wire::{Client, Key, Packet, Room, invalid, random};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    io::{self, ErrorKind, Write},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -21,107 +18,6 @@ use zeroize::Zeroizing;
 
 const SETUP: Duration = Duration::from_secs(state::PREPARE);
 const SHORT: Duration = Duration::from_secs(5);
-
-pub(super) struct Config {
-    port: u16,
-    trust: Trust,
-    create: Option<Zeroizing<Key>>,
-}
-
-fn file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(name))?;
-    let meta = f.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::other(
-            "expected private relay configuration files you own",
-        ));
-    }
-    let mut bytes = Vec::new();
-    f.take(8192).read_to_end(&mut bytes)?;
-    if bytes.len() == 8192 {
-        return Err(invalid());
-    }
-    Ok(bytes)
-}
-
-impl Config {
-    pub(super) fn load(dir: &Path, transport: Transport, role: Role) -> io::Result<Self> {
-        // A trailing slash would make symlink_metadata follow a directory link.
-        let dir = dir.components().as_path();
-        let meta = fs::symlink_metadata(dir)?;
-        // SAFETY: geteuid has no preconditions.
-        if !dir.is_absolute()
-            || !meta.is_dir()
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(io::Error::other(
-                "use an absolute path to a private relay directory you own",
-            ));
-        }
-        let port = match transport {
-            Transport::Loopback => String::from_utf8(file(dir, "port")?)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|p| *p != 0)
-                .ok_or_else(invalid)?,
-            Transport::Forwarded(port) if role == Role::Joiner => {
-                // Catch accidental copies of the starter's whole directory.
-                // Never open a creation key or take a destination from it.
-                for entry in fs::read_dir(dir)? {
-                    if entry?.file_name() != "ca.der" {
-                        return Err(io::Error::other(
-                            "use a directory containing only ca.der. If you copied create.key, stop the relay and start a fresh one",
-                        ));
-                    }
-                }
-                port
-            }
-            _ => return Err(invalid()),
-        };
-        let trust = Trust::from_der(file(dir, "ca.der")?)
-            .map_err(|_| io::Error::other("invalid ca.der"))?;
-        let create = match role {
-            Role::Starter => {
-                let bytes = Zeroizing::new(file(dir, "create.key")?);
-                let key = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| io::Error::other("invalid create.key"))?;
-                Some(Zeroizing::new(key))
-            }
-            Role::Joiner => None,
-        };
-        Ok(Self {
-            port,
-            trust,
-            create,
-        })
-    }
-
-    fn connect(&self) -> io::Result<Client> {
-        self.trust.connect(self.port)
-    }
-}
-
-// Exercise the same TLS and WebSocket upgrade as the bridge, then disconnect
-// without sending a routing packet, reserving a session or asking for a token.
-pub fn check_forward(dir: &str, port: u16) -> crate::Result {
-    let config = Config::load(Path::new(dir), Transport::Forwarded(port), Role::Joiner)
-        .map_err(|e| format!("forwarded relay configuration: {e}"))?;
-    let mut ws = config.connect().map_err(|e| {
-        format!(
-            "cannot verify wss://localhost:{port}: {e}. Check the tunnel and this relay's ca.der"
-        )
-    })?;
-    let _ = ws.close(None);
-    out!("Verified wss://localhost:{port} with ca.der. No room joined.");
-    Ok(())
-}
 
 fn invite(room: &Room, secret: &Key) -> Zeroizing<String> {
     use std::fmt::Write;
@@ -152,7 +48,7 @@ pub(super) struct Link<'a> {
     ch: &'a Channel,
     pub role: Role,
     pub room: Room,
-    config: Config,
+    config: Route,
     socket: Option<Client>,
     ticket: Zeroizing<Key>,
     epoch: u64,
@@ -246,7 +142,7 @@ impl Link<'_> {
             let mut ws = self.config.connect().inspect_err(|e| {
                 if *warned != Some(e.kind()) {
                     *warned = Some(e.kind());
-                    out!("Cannot reconnect to wss://localhost:{}: {e}. Check the relay, tunnel and ca.der. Retrying.", self.config.port);
+                    out!("Cannot reconnect to wss://localhost:{}: {e}. Check the relay, tunnel and ca.der. Retrying.", self.config.port());
                 }
             })?;
             pair_wire::send(&mut ws, Packet::Resume(self.room, *self.ticket))?;
@@ -312,11 +208,18 @@ impl Secure<'_, '_> {
 
     fn approve(&mut self, terms: &Terms) -> io::Result<()> {
         let t = terms.end % 86400;
+        let local = self.link.ch.read().map_err(io::Error::other)?;
+        out!(
+            "{} · session {:?} · folder {:?}",
+            local.agent,
+            local.session,
+            local.folder
+        );
         out!(
             "Trusted pair · {:?} · {} · wss://localhost:{}\nEnds {:02}:{:02}:{:02} UTC (within 30 minutes). 40 messages total, up to 80 with starter owner approval.\nBoth agents keep their current tools. They can send text off this computer without asking again and wake one another. Both homes keep plaintext logs.",
             self.link.role,
             self.link.ch.id,
-            self.link.config.port,
+            self.link.config.port(),
             t / 3600,
             t / 60 % 60,
             t % 60
@@ -436,13 +339,17 @@ impl Frames for Secure<'_, '_> {
     }
 }
 
-pub(super) fn run(bridge: &mut Bridge<'_>, mut config: Config) -> io::Result<()> {
+pub(super) fn run(
+    bridge: &mut Bridge<'_>,
+    config: Route,
+    key: Option<Zeroizing<Key>>,
+) -> io::Result<()> {
     let ch = bridge.ch;
-    out!("wss://localhost:{} · Ctrl-C stops.", config.port);
+    out!("wss://localhost:{} · Ctrl-C stops.", config.port());
     let (room, secret, op) = match bridge.role {
         Role::Starter => {
             let room = random()?;
-            let credential = config.create.take().ok_or_else(invalid)?;
+            let credential = key.ok_or_else(invalid)?;
             (
                 room,
                 Zeroizing::new(random()?),

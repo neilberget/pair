@@ -1,6 +1,8 @@
 //! Same-owner experiments. Only the owner selects a transport.
 mod bridge;
 mod protocol;
+mod route;
+mod selection;
 mod state;
 
 use crate::{
@@ -8,8 +10,10 @@ use crate::{
     agents::{self, Me, Wake},
     store,
 };
+use bridge::Transport;
 pub use protocol::MAX_TEXT;
 use protocol::{Entry, Handoff, Role};
+use route::Route;
 use state::{Channel, State};
 pub use state::{is_id, reserved};
 use std::{
@@ -20,15 +24,30 @@ use std::{
 
 const HELP: &str = "\
 Developer preview. Use two trusted sessions on computers you control.
-Use the same revision as pair on PATH in owner and agent shells. See the
-README for the developer install, skill and permission checks.
-  pair remote prepare                  reserve this exact agent for ten minutes
-  pair remote start ID --socket PATH   inspect the starter in an owner terminal
-  pair remote join ID --socket PATH    inspect the joiner in an owner terminal
-  pair remote start ID --loopback DIR  create a private invitation over WSS
-  pair remote join ID --loopback DIR   paste it at the hidden terminal prompt
-  pair remote check --forwarded DIR PORT   test WSS before preparing
-  pair remote join ID --forwarded DIR PORT join through your existing tunnel
+Use the same revision of pair on PATH in owner and agent shells. See the
+README for developer installation, skill and permission checks.
+  pair remote prepare                      reserve this exact agent for ten minutes
+
+Save a route once per running relay in private owner terminals.
+  pair remote save NAME --loopback DIR       remember the starter's local relay
+  pair remote save NAME --forwarded DIR PORT remember the joiner's local tunnel
+  pair remote check --via NAME               test a saved route without joining
+  pair remote forget NAME                    remove just the local shortcut
+
+After both agents prepare, repeat the same two commands for each pair.
+  pair remote start [ID] --via NAME          create a fresh private invitation
+  pair remote join [ID] --via NAME           paste it at the hidden terminal prompt
+Omit ID for the only fresh local session or choose from a numbered list.
+A route never saves a session or approval. Use a lowercase name like lab.
+If the relay changes, verify the new CA and save a new route.
+
+You can also give the route directly.
+  pair remote start [ID] --loopback DIR
+  pair remote join [ID] --loopback DIR
+  pair remote check --forwarded DIR PORT
+  pair remote join [ID] --forwarded DIR PORT
+  pair remote start ID --socket PATH         inspect the starter in an owner terminal
+  pair remote join ID --socket PATH          inspect the joiner in an owner terminal
 Use --loopback with the private directory created by pair-relay.
 For two computers, start on the relay computer. On the joiner, forward
 127.0.0.1:PORT to the relay over SSH and use --forwarded with a private
@@ -63,95 +82,120 @@ fn owner() -> Result {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Transport {
-    Socket,
-    Loopback,
-    Forwarded(u16),
+fn direct(args: &[String]) -> Result<Route> {
+    match args {
+        [flag, dir] if flag == "--loopback" => {
+            Route::load(dir.as_ref(), None).map_err(|e| format!("local relay configuration: {e}"))
+        }
+        [flag, dir, port] if flag == "--forwarded" => {
+            let port = port
+                .parse()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or("use a local forwarded port from 1 to 65535")?;
+            Route::load(dir.as_ref(), Some(port))
+                .map_err(|e| format!("forwarded relay configuration: {e}"))
+        }
+        _ => Err(HELP.into()),
+    }
 }
 
-fn forwarded_port(port: &str) -> Result<u16> {
-    port.parse()
-        .ok()
-        .filter(|p| *p != 0)
-        .ok_or_else(|| "use a local forwarded port from 1 to 65535".into())
+fn interactive_output() -> Result {
+    if !std::io::stdout().is_terminal() {
+        return Err("use an interactive owner terminal without output redirection".into());
+    }
+    Ok(())
 }
 
 pub fn run(rest: Vec<String>) -> Result {
-    let usage = || Err(HELP.into());
-    match rest.first().map(String::as_str) {
-        None | Some("--help" | "-h") => {
+    let Some((verb, args)) = rest.split_first() else {
+        out!("{HELP}");
+        return Ok(());
+    };
+    match verb.as_str() {
+        "--help" | "-h" => {
             out!("{HELP}");
             Ok(())
         }
-        Some("prepare") if rest.len() == 1 => prepare(),
-        Some("check") => {
+        "prepare" if args.is_empty() => prepare(),
+        "start" | "join" => {
             owner()?;
-            let [_, flag, dir, port] = rest.as_slice() else {
-                return usage();
-            };
-            if flag != "--forwarded" {
-                return usage();
-            }
-            bridge::check_forward(dir, forwarded_port(port)?)
-        }
-        Some(which @ ("start" | "join")) => {
-            owner()?;
-            let [_, id, flag, path, extra @ ..] = rest.as_slice() else {
-                return usage();
-            };
-            let transport = match (flag.as_str(), extra) {
-                ("--socket", []) => Transport::Socket,
-                ("--socket", [opt]) if opt == "--approve" => Transport::Socket,
-                ("--loopback", []) => Transport::Loopback,
-                ("--forwarded", [port]) if which == "join" => {
-                    Transport::Forwarded(forwarded_port(port)?)
-                }
-                _ => return usage(),
-            };
-            if !matches!(transport, Transport::Socket) && !std::io::stdout().is_terminal() {
-                return Err("use an interactive owner terminal without output redirection".into());
-            }
-            let role = if which == "start" {
+            let role = if verb == "start" {
                 Role::Starter
             } else {
                 Role::Joiner
             };
-            let ch = Channel::open(id)?;
-            let s = ch.read()?;
-            if s.role.is_some() || s.ended.is_some() {
-                return Err("preparation used or expired".into());
-            }
-            let label = match transport {
-                Transport::Socket => "Local socket test",
-                Transport::Loopback => "Encrypted loopback test",
-                Transport::Forwarded(_) => "Encrypted test through an owner-managed tunnel",
-            };
-            let port = match transport {
-                Transport::Forwarded(port) => format!(" {port}"),
-                _ => String::new(),
-            };
-            out!(
-                "{label} · {role:?} {id} · {} · session {:?}\nFolder {:?} · prepared {} seconds ago\n{flag} {path:?}{port}",
-                s.agent,
-                s.session,
-                s.folder,
-                state::now().saturating_sub(s.created)
-            );
-            if let Some(argv) = &s.push {
-                out!("Push program {:?} · home {:?}", argv[0], s.home);
-            }
-            out!(
-                "This agent may exchange text and wake another fully trusted session without asking again. Both agents can use their tools. Up to 40 messages (80 with your extension), 30 minutes. Ctrl-C stops."
-            );
-            if matches!(transport, Transport::Socket) && extra.is_empty() {
-                out!("To authorize, repeat the command with --approve.");
-                return Ok(());
-            }
-            bridge::run(&ch, role, path, transport, &s)
+            connect(role, args)
         }
-        _ => usage(),
+        "save" | "check" | "forget" => {
+            owner()?;
+            match (verb.as_str(), args) {
+                ("check", [flag, name]) if flag == "--via" => Route::saved(name)?.check(),
+                ("check", [flag, ..]) if flag == "--forwarded" => direct(args)?.check(),
+                ("save", [name, flags @ ..]) => direct(flags)?.save(name),
+                ("forget", [name]) => route::forget(name),
+                _ => Err(HELP.into()),
+            }
+        }
+        _ => Err(HELP.into()),
     }
+}
+
+fn connect(role: Role, args: &[String]) -> Result {
+    let (id, flags) = match args {
+        [id, flags @ ..] if !id.starts_with('-') => (Some(id.as_str()), flags),
+        _ => (None, args),
+    };
+    // The plaintext fixture requires two commands naming the same handle.
+    // Never reselect a different session on the second, approving command.
+    if let [flag, path, extra @ ..] = flags
+        && flag == "--socket"
+    {
+        if id.is_none() {
+            return Err(
+                "the plaintext socket test needs an explicit local handle before --socket".into(),
+            );
+        }
+        if !(extra.is_empty() || extra == ["--approve"]) {
+            return Err(HELP.into());
+        }
+        let p = inspect(role, id)?;
+        out!("Local socket test · --socket {path:?}");
+        if extra.is_empty() {
+            out!("To authorize, repeat the command with --approve.");
+            return Ok(());
+        }
+        return bridge::run(&p.channel, role, Transport::Socket(path), &p.state);
+    }
+
+    interactive_output()?;
+    let (route, saved) = match flags {
+        [flag, name] if flag == "--via" => (Route::saved(name)?, true),
+        _ => (direct(flags)?, false),
+    };
+    if route.forwarded() && role == Role::Starter {
+        return Err("a forwarded route can only join. Start on the relay computer".into());
+    }
+    let p = inspect(role, id)?;
+    route.describe();
+    if saved {
+        route.check().map_err(|e| format!(
+            "{e}. No preparation claimed. Restore the route and retry within the original ten minutes"
+        ))?;
+    }
+    bridge::run(&p.channel, role, Transport::Encrypted(route), &p.state)
+}
+
+fn inspect(role: Role, id: Option<&str>) -> Result<selection::Prepared> {
+    let p = selection::select(id)?;
+    out!("{role:?} · {}", selection::describe(&p));
+    if let Some(argv) = &p.state.push {
+        out!("Push program {:?} · home {:?}", argv[0], p.state.home);
+    }
+    out!(
+        "This agent may exchange text and wake another fully trusted session without asking again. Both agents can use their tools. Up to 40 messages (80 with your extension), 30 minutes. Ctrl-C stops."
+    );
+    Ok(p)
 }
 
 // Unlike local pairing, a remote reservation cannot rely on nearest-process
@@ -192,7 +236,7 @@ fn prepare() -> Result {
         "Check that pair on PATH is this build before using the commands below. Keep the same build and home throughout."
     );
     out!(
-        "Give the owner {id}. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
+        "Give the owner {id}. They can omit it for an encrypted pair. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
     );
     out!(
         "Only the owner handles the relay, SSH tunnel, invitations and verification codes. Keep them out of agent messages."

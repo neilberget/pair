@@ -593,8 +593,11 @@ fn ambiguous_file_sends_do_not_fall_back_to_the_local_pair() {
     let w = World::new();
     let id = w.pair(CLAUDE, CODEX);
     fs::write(w.home.join("msg"), "private").unwrap();
+    fs::write(w.home.join("--pair"), "private").unwrap();
     for args in [
         &["say", "--file", "msg", "--pair"][..],
+        &["say", "--file", "--pair"],
+        &["say", "--file=msg", "--pair=abcdef"],
         &["say", "--file", "msg", "extra", "--pair", "abcdef"],
         &["say", "--pair", "abcdef", "--file", "msg", "--pair", &id],
         &["say", "--file", "msg", "--pair=abcdef"],
@@ -604,6 +607,17 @@ fn ambiguous_file_sends_do_not_fall_back_to_the_local_pair() {
     }
     assert!(w.read("codex-calls").is_empty());
     assert!(w.ok(CLAUDE, &["log"]).is_empty());
+}
+
+#[test]
+fn option_like_text_and_explicit_file_paths_still_work() {
+    let w = World::new();
+    w.pair(CLAUDE, CODEX);
+    w.ok(CLAUDE, &["say", "--pair=abc is wrong"]);
+    fs::write(w.home.join("--pair"), "file contents").unwrap();
+    w.ok(CLAUDE, &["say", "--file", "./--pair"]);
+    let log = w.ok(CLAUDE, &["log"]);
+    assert!(log.contains("--pair=abc is wrong") && log.contains("file contents"));
 }
 
 #[test]
@@ -967,5 +981,32 @@ fn loopback_is_explicit_and_owner_only() {
             assert!(w.run(PLAIN, &args).err.contains("terminal"));
             assert_ne!(w.run(CODEX, &[&[verb][..], options].concat()).code, 0);
         }
+    }
+}
+
+#[test]
+fn saved_routes_are_owner_only_even_without_a_handle() {
+    let w = World::new();
+    let help = w.ok(PLAIN, &["remote", "--help"]);
+    for command in ["remote save", "remote check --via", "remote forget", "--via NAME"] {
+        assert!(help.contains(command), "missing {command} in remote help");
+    }
+    for args in [
+        &["remote", "save", "desk", "--loopback", "/tmp"][..],
+        &["remote", "save", "desk", "--forwarded", "/tmp", "42000"],
+        &["remote", "check", "--via", "desk"],
+        &["remote", "forget", "desk"],
+        &["remote", "start", "--via", "desk"],
+        &["remote", "join", "--via", "desk"],
+        &["remote", "start", "rabc123", "--via", "desk"],
+        &["remote", "join", "rabc123", "--via", "desk"],
+    ] {
+        for agent in [CLAUDE, CODEX, GROK, AGY] {
+            let out = w.run(agent, args);
+            assert_eq!(out.code, 1, "{args:?}: {out:?}");
+            assert!(out.err.contains(agent[0].0) && out.err.contains("owner terminal"), "{args:?}: {out:?}");
+        }
+        let out = w.run(PLAIN, args);
+        assert!(out.code == 1 && out.err.contains("interactive terminal"), "{args:?}: {out:?}");
     }
 }

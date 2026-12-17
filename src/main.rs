@@ -405,7 +405,10 @@ fn say(args: Args) -> Result {
     let (p, m, _, me) = mine(&args)?;
     current(&m)?;
     let text = match args.first() {
-        Some(s) if s.starts_with("--pair=") => return Err("use --pair ID".into()),
+        Some(s) if (s.starts_with("--pair=") || s.starts_with("--file="))
+            && (args.rest.len() > 1 || !s.contains(char::is_whitespace)) => {
+            return Err("use --pair ID and --file PATH".into());
+        }
         Some("--file") => {
             let [_, path] = args.rest.as_slice() else {
                 return Err("usage: pair say [--pair ID] --file PATH".into());
@@ -479,6 +482,9 @@ fn say(args: Args) -> Result {
 /// Agents are allowed to run `pair say` without asking, so it should not be a way to
 /// pass on any file. This catches mistakes; it is no wall against a hostile agent. A partner shares the folder: for a file there, naming it will do.
 fn message_file(path: &str, remote: bool) -> Result<String> {
+    if path.starts_with("--") {
+        return Err("--file needs a path. Prefix a filename starting with -- with ./".into());
+    }
     const LIMIT: u64 = 256 * 1024;
     let bad = |e: std::io::Error| format!("could not read {path}: {e}");
     let real = fs::canonicalize(path).map_err(bad)?;
