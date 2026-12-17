@@ -169,6 +169,18 @@ fn active(me: &Me) -> Result<Option<Pair>> {
     Ok(hits.pop().map(|(p, _)| p))
 }
 
+/// Pairs from before `store::FORMAT` kept messages where this version does not look.
+fn current(m: &Meta) -> Result {
+    if m.format < store::FORMAT {
+        return Err(format!(
+            "pair {} was started by an older version of pair, and this one cannot carry its messages. \
+             Run `pair end`, then start a new pair",
+            m.id
+        ));
+    }
+    Ok(())
+}
+
 /// The pair this command is about, as it is now, and this session's place in it.
 fn mine(args: &Args) -> Result<(Pair, Meta, Me, usize)> {
     let me = args.me()?;
@@ -284,6 +296,7 @@ fn start(mut args: Args) -> Result {
         sent: 0,
         limit: LIMIT,
         ended: false,
+        format: store::FORMAT,
     };
     let id = &meta.id;
     let prompt = format!(
@@ -336,40 +349,40 @@ fn join(args: Args) -> Result {
     if let Some(other) = active(&me)?.filter(|a| a.id != p.id) {
         return Err(format!("this session is already in pair {}; run `pair end` first", other.id));
     }
-    let m = p.update(|m| {
+    let joined = |m: &Meta| format!("{} joined the pair and is ready.", m.members[1].name);
+    let m = p.record(|m| {
         if m.ended {
             return Err("that pair has ended".into());
         }
+        current(m)?;
         match place(m, &me) {
             Some(1) => return Err("you started that pair; the other session joins it".into()),
-            Some(_) => {
-                // Joining again, perhaps with a new session ID.
-                m.members[1].session = me.session.clone();
-                return Ok(m.clone());
-            }
+            // Joining again, perhaps with a new session ID.
+            Some(_) => m.members[1].session = me.session.clone(),
             None if m.members.len() > 1 => {
                 return Err("another session already joined that pair".into());
             }
-            None => {}
+            None => {
+                let second = if m.members[0].name == me.agent.name { " 2" } else { "" };
+                m.members.push(Member {
+                    agent: me.agent.id.clone(),
+                    name: format!("{}{second}", me.agent.name),
+                    session: me.session.clone(),
+                    terminal: me.terminal.clone(),
+                });
+            }
         }
-        let second = if m.members[0].name == me.agent.name { " 2" } else { "" };
-        m.members.push(Member {
-            agent: me.agent.id.clone(),
-            name: format!("{}{second}", me.agent.name),
-            session: me.session.clone(),
-            terminal: me.terminal.clone(),
-        });
-        Ok(m.clone())
+        let pushed = agents::of_member(&m.members[0].agent)?.wake == Wake::Push;
+        let event = (!pushed).then(|| Entry::Event { event: joined(m), to: Some(1) });
+        Ok((m.clone(), event))
     })?;
     let starter = &m.members[0];
-    let event = format!("{} joined the pair and is ready.", m.members[1].name);
-    if agents::of_member(&starter.agent)?.wake == Wake::Push {
-        // This costs the starter a turn, so only when it has something to do with it.
-        if m.awaited && let Err(e) = push(starter, &format!("[pair] {event}")) {
-            out!("{} could not be told you joined ({e}); it can still see it in `pair status`.\n", starter.name);
-        }
-    } else {
-        p.inbox(1, &Entry::Event { event })?;
+    // This costs the starter a turn, so only when it has something to do with it.
+    if agents::of_member(&starter.agent)?.wake == Wake::Push
+        && m.awaited
+        && let Err(e) = push(starter, &format!("[pair] {}", joined(&m)))
+    {
+        out!("{} could not be told you joined ({e}); it can still see it in `pair status`.\n", starter.name);
     }
     out!("{}", briefing(&me, &m, 2, &starter.name));
     if m.task.is_empty() {
@@ -382,6 +395,7 @@ fn join(args: Args) -> Result {
 
 fn say(args: Args) -> Result {
     let (p, m, _, me) = mine(&args)?;
+    current(&m)?;
     let text = match args.first() {
         Some("--file") => {
             let path = args.rest.get(1).ok_or("which file? pair say --file PATH")?;
@@ -411,9 +425,14 @@ fn say(args: Args) -> Result {
     }
     let from = &m.members[me - 1].name;
     let pushed = agents::of_member(&to.agent)?.wake == Wake::Push;
-    let entry =
-        |n| Entry::Message { n, t: store::clock(), from: from.clone(), text: text.into() };
-    let (n, limit) = p.update(|m| {
+    let entry = |n| Entry::Message {
+        n,
+        t: store::clock(),
+        from: from.clone(),
+        to: Some(other),
+        text: text.into(),
+    };
+    let (n, limit) = p.record(|m| {
         if m.ended {
             return Err("this pair has ended. Nothing was sent".into());
         }
@@ -424,19 +443,19 @@ fn say(args: Args) -> Result {
             ));
         }
         m.sent += 1;
-        if !pushed {
-            p.inbox(other, &entry(m.sent))?;
-        }
-        Ok((m.sent, m.limit))
+        // A pushed message is logged once it has arrived, below.
+        Ok(((m.sent, m.limit), (!pushed).then(|| entry(m.sent))))
     })?;
-    if pushed && let Err(e) = push(to, &format!("[pair: from {from}] {text}")) {
-        p.update(|m| {
-            m.sent -= 1;
-            Ok(())
-        })?;
-        return Err(format!("{} could not be reached, nothing was sent: {e}", to.name));
+    if pushed {
+        if let Err(e) = push(to, &format!("[pair: from {from}] {text}")) {
+            p.update(|m| {
+                m.sent -= 1;
+                Ok(())
+            })?;
+            return Err(format!("{} could not be reached, nothing was sent: {e}", to.name));
+        }
+        p.log(&entry(n))?;
     }
-    p.log(&entry(n))?;
     let note = if pushed || p.listening(other) {
         String::new()
     } else {
@@ -483,7 +502,8 @@ fn listen(mut args: Args) -> Result {
     if let Some(id) = args.first() {
         args.pair = Some(id.to_string());
     }
-    let (p, _, who, me) = mine(&args)?;
+    let (p, m, who, me) = mine(&args)?;
+    current(&m)?;
     if who.agent.wake == Wake::Push {
         return Err(format!(
             "nothing to listen for: {}'s messages start a new turn here by themselves, once this one has ended. \
@@ -495,11 +515,11 @@ fn listen(mut args: Args) -> Result {
     let began = Instant::now();
     loop {
         p.beat(me)?;
-        let m = p.meta()?; // read before the inbox, so the last message still prints
+        let m = p.meta()?; // read before the log, so the last message still prints
         let (entries, read_to) = p.unread(me)?;
         for e in &entries {
             match e {
-                Entry::Event { event } => out!("[pair] {event}"),
+                Entry::Event { event, .. } => out!("[pair] {event}"),
                 Entry::Message { n, text, from, .. } if once => {
                     out!("[pair: from {from}, message {n}]\n{text}\n");
                 }
@@ -568,6 +588,7 @@ fn log(args: Args) -> Result {
         None => active(&args.me()?)?.ok_or(NOT_IN_A_PAIR)?,
     };
     let mut rows = p.messages()?;
+    rows.retain(|r| matches!(r, Entry::Message { .. }));
     match args.first() {
         Some("-n") => {
             let count = number(args.rest.get(1).map(String::as_str), USAGE)? as usize;
@@ -581,7 +602,7 @@ fn log(args: Args) -> Result {
     }
     let known = agents::all()?;
     for r in rows {
-        if let Entry::Message { n, t, from, text } = r {
+        if let Entry::Message { n, t, from, text, .. } = r {
             // Pairs from before 0.3 logged the agent's id.
             let name = known.iter().find(|a| a.id == from).map_or(&from, |a| &a.name);
             out!("--- {n} · {t} · {name}\n{text}\n");

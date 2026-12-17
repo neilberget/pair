@@ -1,22 +1,28 @@
 //! What a pair keeps on disk, in `~/.local/state/pair/<id>/`:
 //!
-//! - `meta.json`    who is in it and the message count; change it only in `update`
-//! - `log.jsonl`    the conversation
-//! - `inbox-N`      lines for member N, unless messages are pushed to it;
-//!   `cursor-N` is how many bytes it has read
+//! - `meta.json`    who is in it and the message count; change it only in
+//!   `update` or `record`
+//! - `log.jsonl`    the conversation; each line says which member it is for, and
+//!   is written only under the pair's lock, so lines never mix. A line a
+//!   failed write left without its end is cut off before the next one
+//! - `cursor-N`     how many bytes of the log member N has read
 //! - `heartbeat-N`  touched while member N runs `pair listen`
 //!
 //! Member 1 started the pair, member 2 joined it.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+
+/// The layout of a pair's folder. Pairs before 1 kept a separate inbox file for
+/// each member, which this version does not read.
+pub const FORMAT: u32 = 1;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Member {
@@ -42,13 +48,35 @@ pub struct Meta {
     pub sent: i64,
     pub limit: i64,
     pub ended: bool,
+    #[serde(default)]
+    pub format: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Entry {
-    Event { event: String },
-    Message { n: i64, t: String, from: String, text: String },
+    Event {
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<usize>,
+    },
+    Message {
+        n: i64,
+        t: String,
+        from: String,
+        /// The member it is for. Older logs do not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<usize>,
+        text: String,
+    },
+}
+
+impl Entry {
+    fn to(&self) -> Option<usize> {
+        match self {
+            Entry::Event { to, .. } | Entry::Message { to, .. } => *to,
+        }
+    }
 }
 
 pub struct Pair {
@@ -187,47 +215,89 @@ impl Pair {
         parse(&path, &at(&path, fs::read(&path))?)
     }
 
-    fn write_meta(&self, m: &Meta) -> Result {
-        let (tmp, path) = (self.dir.join("meta.tmp"), self.dir.join("meta.json"));
-        let json = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
-        at(&tmp, fs::write(&tmp, json))?;
+    /// Whole or not at all, also when this process dies halfway.
+    fn replace(&self, file: &str, data: &[u8]) -> Result {
+        let (tmp, path) = (self.dir.join(format!("{file}.tmp")), self.dir.join(file));
+        at(&tmp, fs::write(&tmp, data))?;
         at(&path, fs::rename(&tmp, &path))
+    }
+
+    fn write_meta(&self, m: &Meta) -> Result {
+        self.replace("meta.json", &serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?)
     }
 
     /// Change the meta under the pair's lock. Nothing is saved if `f` fails.
     pub fn update<T>(&self, f: impl FnOnce(&mut Meta) -> Result<T>) -> Result<T> {
+        self.record(|m| Ok((f(m)?, None)))
+    }
+
+    /// Change the meta and add the entry `f` gives to the log, under the pair's
+    /// lock. Nothing is saved if `f` fails.
+    pub fn record<T>(&self, f: impl FnOnce(&mut Meta) -> Result<(T, Option<Entry>)>) -> Result<T> {
         let _lock = lock(&self.dir.join("lock"))?;
-        let mut m = self.meta()?;
-        let out = f(&mut m)?;
+        let before = self.meta()?;
+        let mut m = before.clone();
+        let (out, entry) = f(&mut m)?;
+        // The meta first: after a crash between the two, a message number is
+        // skipped rather than used twice.
         self.write_meta(&m)?;
+        if let Some(e) = entry
+            && let Err(err) = self.append(&e)
+        {
+            // Not written, so not counted either.
+            return Err(match self.write_meta(&before) {
+                Ok(()) => err,
+                Err(undo) => format!("{err}; then {undo}"),
+            });
+        }
         Ok(out)
     }
 
-    fn append(&self, file: &str, entry: &Entry) -> Result {
-        let path = self.dir.join(file);
+    /// Add an entry to the log, under the pair's lock.
+    pub fn log(&self, entry: &Entry) -> Result {
+        let _lock = lock(&self.dir.join("lock"))?;
+        self.append(entry)
+    }
+
+    /// Only with the pair's lock held: a long line is not written in one piece,
+    /// and two at once could mix.
+    fn append(&self, entry: &Entry) -> Result {
+        let path = self.dir.join("log.jsonl");
         let mut line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         line.push('\n');
-        let f = OpenOptions::new().append(true).create(true).open(&path);
-        at(&path, f.and_then(|mut f| f.write_all(line.as_bytes())))
+        let write = || {
+            let mut f = OpenOptions::new().read(true).append(true).create(true).open(&path)?;
+            // A write that stopped partway (a full disk, a killed process) left a
+            // line with no end, and the next one would be joined onto it. No
+            // cursor is past it, since they stop after a newline.
+            let len = f.metadata()?.len();
+            if len > 0 {
+                let mut last = [0u8];
+                f.read_exact_at(&mut last, len - 1)?;
+                if last[0] != b'\n' {
+                    let mut all = vec![0; len as usize];
+                    f.read_exact_at(&mut all, 0)?;
+                    f.set_len(all.iter().rposition(|b| *b == b'\n').map_or(0, |i| i as u64 + 1))?;
+                }
+            }
+            f.write_all(line.as_bytes())
+        };
+        at(&path, write())
     }
 
-    pub fn log(&self, entry: &Entry) -> Result {
-        self.append("log.jsonl", entry)
-    }
-
+    /// The whole log, but for a line still being written.
     pub fn messages(&self) -> Result<Vec<Entry>> {
         let path = self.dir.join("log.jsonl");
-        lines(&path, &read_or_empty(&path)?)
+        let data = read_or_empty(&path)?;
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        lines(&path, &data[..end])
     }
 
-    pub fn inbox(&self, member: usize, entry: &Entry) -> Result {
-        self.append(&format!("inbox-{member}"), entry)
-    }
-
-    /// New inbox entries, and the position to `mark_read` once they are shown.
-    /// A line still being written is left for next time.
-    pub fn unread(&self, member: usize) -> Result<(Vec<Entry>, Option<usize>)> {
-        let inbox = self.dir.join(format!("inbox-{member}"));
+    /// Entries for `member` that it has not read, and the position to
+    /// `mark_read` once they are shown. A line still being written is left for
+    /// next time.
+    pub fn unread(&self, member: usize) -> Result<(Vec<Entry>, Option<u64>)> {
+        let log = self.dir.join("log.jsonl");
         let cursor = self.dir.join(format!("cursor-{member}"));
         let pos = match read_or_empty(&cursor)? {
             c if c.is_empty() => 0,
@@ -236,17 +306,25 @@ impl Pair {
                 .parse()
                 .map_err(|e| format!("{}: {e}", cursor.display()))?,
         };
-        let data = read_or_empty(&inbox)?;
-        let new = data.get(pos..).unwrap_or_default();
-        match new.iter().rposition(|b| *b == b'\n') {
-            Some(last) => Ok((lines(&inbox, &new[..=last])?, Some(pos + last + 1))),
-            None => Ok((vec![], None)),
+        let mut new = vec![];
+        match File::open(&log) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            f => {
+                let mut f = at(&log, f)?;
+                at(&log, f.seek(SeekFrom::Start(pos)))?;
+                at(&log, f.read_to_end(&mut new))?;
+            }
         }
+        let Some(last) = new.iter().rposition(|b| *b == b'\n') else {
+            return Ok((vec![], None));
+        };
+        let mut entries = lines(&log, &new[..=last])?;
+        entries.retain(|e| e.to() == Some(member));
+        Ok((entries, Some(pos + last as u64 + 1)))
     }
 
-    pub fn mark_read(&self, member: usize, pos: usize) -> Result {
-        let path = self.dir.join(format!("cursor-{member}"));
-        at(&path, fs::write(&path, pos.to_string()))
+    pub fn mark_read(&self, member: usize, pos: u64) -> Result {
+        self.replace(&format!("cursor-{member}"), pos.to_string().as_bytes())
     }
 
     pub fn listen_lock(&self, member: usize) -> Result<File> {

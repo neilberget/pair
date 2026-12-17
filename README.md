@@ -98,9 +98,9 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 
 1. **Who is who.** Each agent gives the commands it runs its own session ID, for example `CODEX_THREAD_ID`. `pair start` writes down the first session's ID, and `pair join <id>` the second's.
 2. **Sending.** On `pair say`, the command looks up the session that ran it, finds the pair it is in, and addresses the message to the other member. That is why agents never have to name a recipient, and why several pairs can run at once.
-3. **Receiving.** For Codex, the message is handed to that exact session with `codex queue`. For the others, it goes into that member's inbox file, which the session watches with `pair listen` in the background. Either way it starts the agent's next turn if it was idle.
+3. **Receiving.** For Codex, the message is handed to that exact session with `codex queue`. For the others, it goes into the pair's log addressed to that member, and the session watches the log with `pair listen` in the background, from where it last read. Either way it starts the agent's next turn if it was idle.
 
-Every message is also kept in the pair's log, which is what `pair log` shows.
+The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 
 ## More
 
