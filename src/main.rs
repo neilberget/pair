@@ -173,7 +173,7 @@ fn active(me: &Me) -> Result<Option<Pair>> {
 fn current(m: &Meta) -> Result {
     if m.format < store::FORMAT {
         return Err(format!(
-            "pair {} was started by an older version of pair, and this one cannot carry its messages. \
+            "pair {} was started or joined by an older version of pair, and this one cannot carry its messages. \
              Run `pair end`, then start a new pair",
             m.id
         ));
@@ -535,6 +535,7 @@ fn listen(mut args: Args) -> Result {
             out!("[pair] ended");
             break;
         }
+        current(&m)?; // an older version that joins drops the format
         if once && !entries.is_empty() {
             let again = command(&who, &p.id, "listen --once");
             out!("[pair] To hear from {} again, run: {again}", partner_name(&p.meta()?, me));
