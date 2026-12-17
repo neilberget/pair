@@ -589,6 +589,24 @@ fn help() {
 }
 
 #[test]
+fn ambiguous_file_sends_do_not_fall_back_to_the_local_pair() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, CODEX);
+    fs::write(w.home.join("msg"), "private").unwrap();
+    for args in [
+        &["say", "--file", "msg", "--pair"][..],
+        &["say", "--file", "msg", "extra", "--pair", "abcdef"],
+        &["say", "--pair", "abcdef", "--file", "msg", "--pair", &id],
+        &["say", "--file", "msg", "--pair=abcdef"],
+        &["say", "--pair=abcdef", "--file", "msg"],
+    ] {
+        assert_ne!(w.run(CLAUDE, args).code, 0, "{args:?}");
+    }
+    assert!(w.read("codex-calls").is_empty());
+    assert!(w.ok(CLAUDE, &["log"]).is_empty());
+}
+
+#[test]
 fn only_a_message_file_can_be_sent() {
     let w = World::new();
     w.pair(CLAUDE, CODEX);

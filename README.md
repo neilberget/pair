@@ -235,7 +235,8 @@ Inspect each command, then repeat it with `--approve`. Leave both running.
 
 **With either transport**, wait for the starter's ready notice. Each agent
 uses its own handle with `pair say --pair ID 'TEXT'` and
-`pair status --pair ID`. Each message can carry up to 8 KiB. At 40 messages
+`pair status --pair ID`. For a temporary file use `pair say --pair ID --file PATH`.
+The two options work in either order. Each message can carry up to 8 KiB. At 40 messages
 the starter's owner can run `target/debug/pair more --pair ID` once for 80 total.
 Wait for confirmation on both sides before sending message 41.
 The test lasts at most 30 minutes.
