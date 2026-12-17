@@ -99,6 +99,15 @@ impl Screen {
             output: vec![],
         }
     }
+    // Short owner commands and refusals must finish without an invitation.
+    #[track_caller]
+    fn complete(w: &World, args: &[&str], success: bool) -> String {
+        let mut screen = Self::command(w, args);
+        screen.exit(success);
+        let out = screen.read();
+        assert!(!out.contains("pair1.") && !out.contains("Paste the invitation"));
+        out
+    }
     fn read(&mut self) -> String {
         let mut buf = [0; 4096];
         while let Ok(n) = self.owner._master.read(&mut buf) {
@@ -148,6 +157,7 @@ impl Screen {
             .unwrap()
             .into()
     }
+    #[track_caller]
     fn exit(&mut self, success: bool) {
         let start = Instant::now();
         while self.owner.child.try_wait().unwrap().is_none() {
@@ -219,6 +229,31 @@ impl Trial {
         self.right.until("Connected.");
     }
 
+    fn exchange_and_finish(&mut self, task: &str) -> String {
+        self.blocked();
+        self.verify();
+        self.blocked();
+        self.first_approval();
+        self.blocked();
+        self.connect();
+        let (a, b, x, y) = (&self.a, &self.b, &self.x, &self.y);
+        assert!(a.ok(CLAUDE, &["say", "--pair", x, task]).contains("#1"));
+        wait(|| b.read("codex-calls").contains(task));
+        assert!(b.ok(CODEX, &["say", "--pair", y, "reply"]).contains("#2"));
+        assert!(
+            a.ok(CLAUDE, &["listen", "--once", "--timeout", "2", "--pair", x])
+                .contains("reply")
+        );
+        a.ok(CLAUDE, &["end", "--pair", x]);
+        self.left.exit(true);
+        self.right.exit(true);
+        let log = a.ok(CLAUDE, &["log", "--pair", x]);
+        assert_eq!(log, b.ok(CODEX, &["log", "--pair", y]));
+        assert!(log.contains(task) && log.contains("reply") && log.contains("ended · finished"));
+        assert_eq!(b.read("codex-calls").matches(task).count(), 1);
+        log
+    }
+
     fn blocked(&self) {
         for (w, who, id) in [(&self.a, CLAUDE, &self.x), (&self.b, CODEX, &self.y)] {
             assert!(
@@ -260,6 +295,141 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 #[test]
+fn saved_routes_are_private_and_replacement_requires_forget() {
+    let (w, other) = (World::new(), World::new());
+    let server = Server::new(&w, |_| {});
+    let replacement = Server::new(&other, |_| {});
+    let dir = server.dir.to_str().unwrap();
+    let other_dir = replacement.dir.to_str().unwrap();
+    let save = |name: &str, path: &str, ok| {
+        Screen::complete(&w, &["remote", "save", name, "--loopback", path], ok)
+    };
+    let check = ["remote", "check", "--via", "desk"];
+    let forget = ["remote", "forget", "desk"];
+    for name in ["", "../outside", "a/b", "Desk", "--via", &"a".repeat(49)] {
+        assert!(save(name, dir, false).contains("route name"));
+    }
+    save("desk", dir, true);
+    let routes = w.state().join("routes");
+    let file = routes.join("desk.json");
+    assert_eq!((mode(&routes), mode(&file)), (0o700, 0o600));
+    assert!(save("desk", other_dir, false).contains("already exists"));
+    let (_master, slave) = terminal();
+    let denied = w.command(CODEX, &forget).stdin(slave).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("owner terminal"));
+    let verified = Screen::complete(&w, &check, true);
+    assert!(verified.contains(&format!(
+        "Verified wss://localhost:{}",
+        w.read("relay/port")
+    )));
+
+    // Forget removes just the name. Neither an agent nor a failed save
+    // can replace it, and both relay directories remain usable.
+    Screen::complete(&w, &forget, true);
+    assert!(!file.exists());
+    Screen::complete(&w, &check, false);
+    save("desk", other_dir, true);
+    save("original", dir, true);
+    let verified = Screen::complete(&w, &check, true);
+    assert!(verified.contains(&format!(
+        "Verified wss://localhost:{}",
+        other.read("relay/port")
+    )));
+}
+
+#[test]
+fn saved_routes_contain_only_routing_data_and_refuse_links_or_shared_files() {
+    use std::os::unix::fs::symlink;
+
+    let w = World::new();
+    let server = Server::new(&w, |_| {});
+    let save = [
+        "remote",
+        "save",
+        "desk",
+        "--loopback",
+        server.dir.to_str().unwrap(),
+    ];
+    Screen::complete(&w, &save, true);
+    let dir = w.state().join("routes");
+    let file = dir.join("desk.json");
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let values = data.as_object().unwrap();
+    assert_eq!(values.len(), 4);
+    assert_eq!(
+        data["dir"],
+        serde_json::json!(server.dir.canonicalize().unwrap())
+    );
+    assert_eq!(data["port"], w.read("relay/port").parse::<u16>().unwrap());
+    assert_eq!(data["forwarded"], false);
+    assert!(data["ca"] == serde_json::json!(fs::read(server.dir.join("ca.der")).unwrap()));
+
+    let other = dir.join("other.json");
+    fs::rename(&file, &other).unwrap();
+    symlink(&other, &file).unwrap();
+    let refused = || {
+        Screen::complete(&w, &["remote", "check", "--via", "desk"], false);
+        Screen::complete(&w, &["remote", "forget", "desk"], false);
+        Screen::complete(&w, &save, false);
+        assert!(file.exists());
+    };
+    refused();
+    fs::remove_file(&file).unwrap();
+    fs::rename(&other, &file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    refused();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    refused();
+}
+
+#[test]
+fn saved_starter_rejects_stale_routes_before_using_the_preparation() {
+    let (w, other) = (World::new(), World::new());
+    let server = Server::new(&w, |_| {});
+    let _other = Server::new(&other, |_| {});
+    let dir = server.dir.to_str().unwrap();
+    let save = ["remote", "save", "desk", "--loopback", dir];
+    let start = ["remote", "start", "--via", "desk"];
+    let port = server.dir.join("port");
+    let original = w.read("relay/port");
+    fs::write(&port, other.read("relay/port")).unwrap();
+    assert!(Screen::complete(&w, &save, false).contains("cannot verify"));
+    fs::write(&port, &original).unwrap();
+    Screen::complete(&w, &save, true);
+    let id = prepare(&w, CLAUDE);
+    for args in [
+        &["remote", "start", "--via", "desk", "--approve"][..],
+        &["remote", "start", "--via", "desk", "--loopback", dir],
+        &["remote", "start", "--via", "desk", "--via", "desk"],
+    ] {
+        Screen::complete(&w, args, false);
+    }
+    let (_master, slave) = terminal();
+    let out = w.command(PLAIN, &start).stdin(slave).output().unwrap();
+    assert!(!out.status.success());
+    absent(&out.stdout, b"pair1.");
+
+    fs::write(&port, other.read("relay/port")).unwrap();
+    assert!(Screen::complete(&w, &start, false).contains("changed"));
+    fs::write(&port, original).unwrap();
+    assert!(
+        w.ok(CLAUDE, &["status", "--pair", &id])
+            .contains("prepared")
+    );
+    let key = server.dir.join("create.key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_save = ["remote", "save", "other", "--loopback", dir];
+    assert!(Screen::complete(&w, &bad_save, false).contains("private relay configuration"));
+    assert!(Screen::complete(&w, &start, false).contains("private relay configuration"));
+    assert!(
+        w.ok(CLAUDE, &["status", "--pair", &id])
+            .contains("prepared")
+    );
+}
+
+#[test]
 fn mutual_approval_and_confidentiality_after_tls_termination() {
     let capture = Arc::new(Mutex::new(Vec::new()));
     let frames = capture.clone();
@@ -275,26 +445,8 @@ fn mutual_approval_and_confidentiality_after_tls_termination() {
             _ => {}
         }
     });
-    t.blocked();
-    t.verify();
-    t.blocked();
-    t.first_approval();
-    t.blocked();
-    t.connect();
+    t.exchange_and_finish(MARKER);
     let (a, b, x, y) = (&t.a, &t.b, &t.x, &t.y);
-    assert!(a.ok(CLAUDE, &["say", "--pair", x, MARKER]).contains("#1"));
-    wait(|| b.read("codex-calls").contains(MARKER));
-    b.ok(CODEX, &["say", "--pair", y, "reply"]);
-    assert!(
-        a.ok(CLAUDE, &["listen", "--once", "--timeout", "2", "--pair", x])
-            .contains("reply")
-    );
-    a.ok(CLAUDE, &["end", "--pair", x]);
-    t.left.exit(true);
-    t.right.exit(true);
-    let log = a.ok(CLAUDE, &["log", "--pair", x]);
-    assert_eq!(log, b.ok(CODEX, &["log", "--pair", y]));
-    assert!(log.contains(MARKER) && log.contains("ended · finished"));
     let credential = fs::read(t.server.dir.join("create.key")).unwrap();
     let logs = t.server.finish();
     let bytes = capture.lock().unwrap();
@@ -637,3 +789,6 @@ mod faults;
 
 #[path = "forwarded.rs"]
 mod forwarded;
+
+#[path = "selection.rs"]
+mod selection;

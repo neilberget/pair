@@ -5,12 +5,12 @@ mod noise;
 mod terminal;
 
 use super::{
-    Transport, preview,
+    preview,
     protocol::{Handoff, Report, Role, Update},
+    route::Route,
     state::{self, Channel, State, now},
 };
 use crate::{Result, agents, store::at};
-pub(super) use loopback::check_forward;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -25,6 +25,7 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
+pub(super) use terminal::choose;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: libc::c_int) {
@@ -100,6 +101,17 @@ fn recoverable(e: &io::Error) -> bool {
             | ErrorKind::WouldBlock
             | ErrorKind::ConnectionAborted
     )
+}
+
+pub(super) enum Transport<'a> {
+    Socket(&'a str),
+    Encrypted(Route),
+}
+
+// Complete local setup before consuming the exact preparation the owner saw.
+enum Ready {
+    Socket(Socket),
+    Encrypted(Route, Option<zeroize::Zeroizing<pair_wire::Key>>),
 }
 
 struct Socket {
@@ -196,13 +208,7 @@ struct Bridge<'a> {
     agreed_start: Option<u64>,
 }
 
-pub(super) fn run(
-    ch: &Channel,
-    role: Role,
-    path: &str,
-    transport: Transport,
-    prepared: &State,
-) -> Result {
+pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: &State) -> Result {
     let _lifetime = ch.exclusive("bridge")?.ok_or("bridge already running")?;
     let agent = agents::named(&prepared.agent)?;
     let (push, home) = state::push_config(&agent)?;
@@ -213,10 +219,14 @@ pub(super) fn run(
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut instance))
         .map_err(|e| e.to_string())?;
-    let path = Path::new(path);
-    let socket = match transport {
-        Transport::Socket => Some(Socket::open(path, role)?),
-        _ => None,
+    let transport = match transport {
+        Transport::Socket(path) => Ready::Socket(Socket::open(Path::new(path), role)?),
+        Transport::Encrypted(route) => {
+            let key = (role == Role::Starter)
+                .then(|| route.credential())
+                .transpose()?;
+            Ready::Encrypted(route, key)
+        }
     };
     // SAFETY: only this single-threaded foreground process installs the
     // handler. The handler performs just an atomic store.
@@ -243,10 +253,11 @@ pub(super) fn run(
         agreed_start: None,
     };
     out!("Waiting for the other owner.");
-    let result = match socket {
-        Some(socket) => bridge.serve(socket),
-        None => loopback::run(&mut bridge, path, transport)
-            .map_err(|e| format!("loopback stopped: {e}")),
+    let result = match transport {
+        Ready::Socket(socket) => bridge.serve(socket),
+        Ready::Encrypted(route, key) => {
+            loopback::run(&mut bridge, route, key).map_err(|e| format!("loopback stopped: {e}"))
+        }
     };
     ch.update(|s| {
         s.close("bridge stopped");

@@ -928,3 +928,30 @@ fn loopback_is_explicit_and_owner_only() {
         }
     }
 }
+
+#[test]
+fn saved_routes_are_owner_only_even_without_a_handle() {
+    let w = World::new();
+    let help = w.ok(PLAIN, &["remote", "--help"]);
+    for command in ["remote save", "remote check --via", "remote forget", "--via NAME"] {
+        assert!(help.contains(command), "missing {command} in remote help");
+    }
+    for args in [
+        &["remote", "save", "desk", "--loopback", "/tmp"][..],
+        &["remote", "save", "desk", "--forwarded", "/tmp", "42000"],
+        &["remote", "check", "--via", "desk"],
+        &["remote", "forget", "desk"],
+        &["remote", "start", "--via", "desk"],
+        &["remote", "join", "--via", "desk"],
+        &["remote", "start", "rabc123", "--via", "desk"],
+        &["remote", "join", "rabc123", "--via", "desk"],
+    ] {
+        for agent in [CLAUDE, CODEX, GROK, AGY] {
+            let out = w.run(agent, args);
+            assert_eq!(out.code, 1, "{args:?}: {out:?}");
+            assert!(out.err.contains(agent[0].0) && out.err.contains("owner terminal"), "{args:?}: {out:?}");
+        }
+        let out = w.run(PLAIN, args);
+        assert!(out.code == 1 && out.err.contains("interactive terminal"), "{args:?}: {out:?}");
+    }
+}

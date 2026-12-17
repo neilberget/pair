@@ -251,12 +251,13 @@ impl Channel {
     }
 }
 
-/// Called under the same registry lock as local start / join. Old binaries
-/// don't see remote folders. Never create a joinable local meta.json here.
-pub fn reserved(me: &Me) -> Result<Option<String>> {
+/// Snapshot names only. Read each under its own lock and drop old logs
+/// before moving to the next one. A new state appears in one rename.
+pub(super) fn ids() -> Result<Vec<String>> {
+    let mut ids = Vec::new();
     let parent = root()?;
     let dirs = match fs::read_dir(&parent) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ids),
         r => at(&parent, r)?,
     };
     for dir in dirs {
@@ -265,6 +266,15 @@ pub fn reserved(me: &Me) -> Result<Option<String>> {
         if !is_id(&id) || !dir.path().join("state.json").is_file() {
             continue;
         }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Called under the same registry lock as local start / join. Old binaries
+/// don't see remote folders. Never create a joinable local meta.json here.
+pub fn reserved(me: &Me) -> Result<Option<String>> {
+    for id in ids()? {
         let s = Channel::open(&id)?.read()?;
         if s.matches(me) && s.ended.is_none() {
             return Ok(Some(id));
