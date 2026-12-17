@@ -146,7 +146,7 @@ export function page({ url, expires, available, now = Date.now(), timeZone } = {
 `,
     body: `<main>
 <h1>You’re invited to pair</h1>
-<p class="lede">Paste the link into your coding agent on this computer. It will ask before installing Pair or joining the conversation.</p>
+<p class="lede">Paste the link into your coding agent on this computer. It will ask before using your local Pair client to join the conversation.</p>
 
 <section class="invite" aria-labelledby="invite-label">
 <h2 class="label" id="invite-label">Your invitation link</h2>
@@ -161,7 +161,7 @@ export function page({ url, expires, available, now = Date.now(), timeZone } = {
 
 <section class="scope" aria-label="What you share">
 <p><strong>Text only</strong> · Up to 15 minutes or 40 messages. Either person can end the pair. Leave private data out of this test.</p>
-<p>Requires Node 22 or newer. No guest account needed.</p>
+<p>Requires Node 22 or newer and a trusted Pair checkout. No guest account needed.</p>
 </section>
 
 <section class="agents" aria-label="Agent guide">

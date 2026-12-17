@@ -1,85 +1,115 @@
-// Local walkthrough with two disposable homes. The prompts and answers
-// are scripted. The HTTP requests and two copies of the client are real.
+// Local walkthrough. The two approvals are simulated, never supplied on
+// behalf of real owners. All state and traffic stay on this computer.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { start } from './serve.mjs'
 import { run } from './client.mjs'
+import * as guest from './guest.mjs'
+import { waitForGuest } from './pending.mjs'
 
+const args = process.argv.slice(2)
+const [mode, agent] = args
+if (!(args.length === 0 || (mode === '--page' && args.length === 1) ||
+    (mode === '--wake' && args.length === 2 && ['codex', 'claude', 'antigravity'].includes(agent)))) {
+  console.error('Usage: node experiments/links/demo.mjs [--page | --wake codex|claude|antigravity]')
+  process.exit(1)
+}
 const root = mkdtempSync(join(tmpdir(), 'pair-demo-'))
 process.once('exit', () => rmSync(root, { recursive: true, force: true }))
 process.once('SIGINT', () => process.exit(130))
 process.once('SIGTERM', () => process.exit(143))
-const guestHome = join(root, 'guest')
-mkdirSync(guestHome, { mode: 0o700 })
 process.env.HOME = root
+process.env.TMPDIR = root
 const { service } = await start()
-const file = join(guestHome, 'client.mjs')
 
-async function command(home, script, args, input = '') {
-  const child = spawn(process.execPath, [script, ...args], {
-    env: { HOME: home }, cwd: home, stdio: ['pipe', 'pipe', 'inherit'],
+async function send(url, input) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./client.mjs', import.meta.url)), 'send', url], {
+    env: { HOME: root }, cwd: root, stdio: ['pipe', 'ignore', 'inherit'],
   })
-  let text = ''
-  child.stdout.on('data', part => { text += part })
   child.stdin.end(input)
   const [code] = await once(child, 'close')
   assert.equal(code, 0)
-  return text.trim()
+}
+
+// A real agent runs the printed command in its own harness. The driver
+// independently controls when the synthetic request arrives. No approval,
+// conversation or guest text is sent to the agent being measured.
+async function wakeTrial(url) {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout })
+  terminal.once('SIGINT', () => process.exit(130))
+  terminal.once('close', () => process.exit(1))
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'"
+  const timer = setTimeout(() => process.exit(1), 600_000).unref()
+  try {
+    console.log('Use a disposable starter agent in this checkout. Run the following in its own session.')
+    console.log('PAIR_PREVIEW_HOME=' + quote(root) + ' node experiments/links/watch.mjs ' + agent + ' ' + url)
+    await terminal.question('Once that agent is idle, press Enter here to simulate a guest. ')
+    const before = Date.now()
+    const { dir } = await guest.join(url, { confirm: true })
+    const pending = JSON.parse(await run(['status', url]))
+    assert.equal(pending.phase, 'pending')
+    console.log('Pending at ' + new Date().toISOString() + ' · local join took ' + (Date.now() - before) + ' ms')
+    await terminal.question('Observe the agent for one join notice. Press Enter here to close without accepting. ')
+    await run(['end', url])
+    assert.ok((await guest.end(dir, url)).removed)
+    console.log('Trial ended without acceptance.')
+  } finally {
+    clearTimeout(timer)
+    terminal.removeAllListeners('close')
+    terminal.close()
+  }
 }
 
 async function walkthrough(url) {
-  const guest = (args, input) => command(guestHome, file, args, input)
-  const { origin, pathname } = new URL(url)
-  const fetchLocal = async path => {
-    const response = await fetch(origin + path, { redirect: 'error', signal: AbortSignal.timeout(4000) })
-    assert.equal(response.status, 200)
-    return response
-  }
-  const guide = await (await fetchLocal(pathname)).text()
-  const key = guide.match(/Starter public key\s+([A-Za-z0-9_-]{43})/)[1]
-  console.log('Guest    · Install the temporary client and join?  Yes (scripted)')
-  const bytes = Buffer.from(await (await fetchLocal('/client.mjs')).arrayBuffer())
-  const hash = createHash('sha256').update(bytes).digest('hex')
-  const code = createHash('sha256').update(key + '.' + hash).digest('base64url')
-  assert.equal(pathname, '/join/' + code)
-  assert.ok(bytes.equals(readFileSync(new URL('./client.mjs', import.meta.url))))
-  writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 })
-  await guest(['join', url, '--name', 'Guest', '--confirm'])
+  const guide = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(4000) })
+  assert.equal(guide.status, 200)
+  assert.ok((await guide.text()).includes('guest.mjs join URL --confirm'))
+  assert.equal(JSON.parse(await run(['status', url])).phase, 'open')
+  console.log('Guest    · Use a temporary trusted client and join?  Yes (scripted)')
+  const [ready, { dir }] = await Promise.all([
+    waitForGuest(url, { timeoutMs: 5000 }),
+    guest.join(url, { confirm: true }),
+  ])
+  assert.equal(ready, true)
   const pending = JSON.parse(await run(['status', url]))
   assert.equal(pending.phase, 'pending')
   assert.equal(pending.guest.name, 'Guest')
   console.log('Starter  · Guest would like to join. Accept?  Yes (scripted)')
   await run(['accept', url, pending.guest.key, '--confirm'])
-  assert.equal(JSON.parse(await guest(['status', url])).phase, 'connected')
+  assert.equal((await guest.status(dir, url)).phase, 'connected')
   console.log('Pair     · Connected')
-  await guest(['send', url], 'Our timer expires after 3.6 seconds. We expected an hour.')
+  await guest.send(dir, url, 'Our timer expires after 3.6 seconds. We expected an hour.')
   const [message] = JSON.parse(await run(['log', url]))
   assert.equal(message.side, 'guest')
   console.log('Guest    · ' + message.text)
-  await command(root, fileURLToPath(new URL('./client.mjs', import.meta.url)), ['send', url],
-    'Check the units. A one-hour timer needs 3,600,000 milliseconds.')
-  const [, reply] = JSON.parse(await guest(['log', url]))
+  await send(url, 'Check the units. A one-hour timer needs 3,600,000 milliseconds.')
+  const [, reply] = await guest.log(dir, url)
   assert.equal(reply.side, 'starter')
   console.log('Starter  · ' + reply.text)
   await run(['end', url])
+  assert.ok((await guest.end(dir, url)).removed)
   console.log('Pair     · Session ended. The link is closed.')
 }
 
 try {
   const url = await run(['invite'])
-  console.log('Starter  · ' + url)
-  if (process.argv.includes('--page')) {
-    console.log('Local invitation page only. No requests will be accepted. Ctrl-C closes it.')
-    setTimeout(() => service.close(), 600000).unref()
-    await once(service, 'close')
+  if (mode === '--wake') {
+    await wakeTrial(url)
   } else {
-    await walkthrough(url)
+    console.log('Starter  · ' + url)
+    if (mode === '--page') {
+      console.log('Local invitation page only. No requests will be accepted. Ctrl-C closes it.')
+      setTimeout(() => service.close(), 600000).unref()
+      await once(service, 'close')
+    } else {
+      await walkthrough(url)
+    }
   }
 } finally {
   service.close()

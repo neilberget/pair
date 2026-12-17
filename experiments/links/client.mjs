@@ -59,6 +59,24 @@ function load(path) {
   }
 }
 
+// A guest may forget its keys even if the service is gone. The filename
+// alone omits the port, so it cannot identify the original session.
+export function matchesGuest(file, url) {
+  try {
+    const local = load(file)
+    if (local.side !== 'guest' || local.url !== url) return false
+    raw(local.token)
+    raw(local.secret?.x)
+    // A checkout update must not strand local keys. Only cleanup uses
+    // the saved build digest. Network operations still require this build.
+    const digest = local.clientDigest ?? clientDigest
+    return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) &&
+      parseLink(url).id === inviteCode(local.id, digest)
+  } catch {
+    return false
+  }
+}
+
 // Reserve the local slot before contacting the broker. Trying to join your
 // own invitation from the same home must not consume the one guest slot.
 async function reserve(path, claim) {
@@ -76,13 +94,15 @@ async function reserve(path, claim) {
 }
 
 // Use numeric loopback and no proxy or redirect handling, even for a pasted URL.
-async function api(origin, path, token, data) {
+async function api(origin, path, token, data, signal) {
   check(/^http:\/\/127\.0\.0\.1:[1-9][0-9]{3,4}$/.test(origin), 'Invalid local service')
   const headers = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = 'Bearer ' + encoded(raw(token))
+  const timeout = AbortSignal.timeout(4000)
   const response = await new Promise((resolve, reject) => {
     const req = request(origin + '/api/' + path, {
-      headers, method: data ? 'POST' : 'GET', signal: AbortSignal.timeout(4000), agent: false,
+      headers, method: data ? 'POST' : 'GET', agent: false,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     }, resolve)
     req.on('error', reject)
     req.end(data && JSON.stringify(data))
@@ -94,7 +114,11 @@ async function api(origin, path, token, data) {
     check(size <= 256 * 1024, 'Oversized Pair response')
     parts.push(part)
   }
-  if (response.statusCode === 404) throw new Error('Link unavailable, expired or ended')
+  if (response.statusCode === 404) {
+    const error = new Error('Link unavailable, expired or ended')
+    error.code = 'LINK_CLOSED'
+    throw error
+  }
   if (response.statusCode === 409) throw new Error('Session changed or link already used. Check status.')
   check(response.statusCode === 200 || response.statusCode === 201, 'Pair refused the request')
   return JSON.parse(Buffer.concat(parts))
@@ -173,7 +197,7 @@ const usage = `Pair link preview · synthetic text on one machine only
 Ask before installing or joining. Names are self-reported. End an
 unexpected request and make another link. Never send private data.`
 
-export async function run([verb, url, ...args]) {
+export async function run([verb, url, ...args], { signal } = {}) {
   if (!verb || verb === '--help') return usage
   if (verb === 'invite' && url === undefined) {
     const { origin, credential } = load(join(stateDir(), 'starter.json'))
@@ -199,7 +223,7 @@ export async function run([verb, url, ...args]) {
     const proof = channel(url, 'guest', secret, guest, id).prove()
     await reserve(file, async () => {
       const { token } = await api(origin, id + '/join', null, { ...guest, proof })
-      return { url, side: 'guest', id, secret, token }
+      return { url, side: 'guest', id, secret, token, clientDigest }
     })
     return 'pending · waiting for the starter'
   }
@@ -227,7 +251,7 @@ export async function run([verb, url, ...args]) {
     }
     return 'ended'
   }
-  const s = await api(origin, id, token)
+  const s = await api(origin, id, token, undefined, signal)
   const { phase, expires, guest, messages } = s
   check(['open', 'pending', 'connected'].includes(phase) && Number.isSafeInteger(expires))
   check(Array.isArray(messages) && messages.length <= 40 && (phase === 'connected' || !messages.length))
@@ -239,7 +263,7 @@ export async function run([verb, url, ...args]) {
     pipe.verify('starter', s.starterProof)
   }
   if (verb === 'status') {
-    return JSON.stringify({ phase, expires, guest: guest && { name: guest.name, key: guest.key }, count: messages.length })
+    return JSON.stringify({ side, phase, expires, guest: guest && { name: guest.name, key: guest.key }, count: messages.length })
   }
   if (verb === 'accept') {
     check(side === 'starter' && phase === 'pending' && args[0] === guest.key,

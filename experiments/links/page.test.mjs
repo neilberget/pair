@@ -30,7 +30,7 @@ test('an open link shows the invitation, the expiry and the one step', () => {
   assert.match(html, /Open until <time datetime="2030-01-15T15:39:00.000Z">3:39\sPM today<\/time>/);
   assert.match(html, / · about 9 minutes left</);
   assert.match(html, /Paste the link into your coding agent/);
-  for (const fact of ['Local preview', 'Node 22 or newer', 'No guest account', 'ask before installing', 'Text only']) {
+  for (const fact of ['Local preview', 'Node 22 or newer', 'trusted Pair checkout', 'No guest account', 'ask before using your local Pair client', 'Text only']) {
     assert.ok(html.includes(fact), fact);
   }
   assert.match(html, /Leave private data out of this test/);

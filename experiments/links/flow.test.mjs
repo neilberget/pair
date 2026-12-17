@@ -1,5 +1,5 @@
 // Exercise the public CLI and HTTP surface as three disposable local users.
-// The guest starts with Node alone and gets its client from the shared URL.
+// The guest brings a trusted checkout. The invitation never supplies code.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -86,21 +86,22 @@ test('one share link takes a clean guest through consent, a reply and hangup', a
   const instructions = await guide.text()
   assert.equal(await (await get(url + '.txt', 'text/html')).text(), instructions)
   assert.ok(instructions.includes(url))
-  assert.ok(instructions.includes('/client.mjs'))
+  assert.match(instructions, /independently trusted Pair checkout/)
+  assert.match(instructions, /guest\.mjs join URL --confirm/)
+  assert.ok(!instructions.includes('/client.mjs'))
+  assert.equal((await fetch(origin + '/client.mjs')).status, 404)
   assert.equal(host.status(url).phase, 'open')
+  assert.equal(host.status(url).side, 'starter')
 
-  // The test fixture approves only the exact client from this checkout.
-  const bytes = Buffer.from(await (await get(origin + '/client.mjs')).arrayBuffer())
-  assert.ok(bytes.equals(readFileSync(source)))
+  // Verify the local build still matches the original invitation before
+  // taking the slot. No executable comes from the link's origin.
+  const bytes = readFileSync(source)
+  const { id: publicKey } = await (await get(origin + '/api/lookup/' + url.split('/').at(-1))).json()
   const digest = createHash('sha256').update(bytes).digest('hex')
-  assert.ok(instructions.includes(digest))
-  // The guest can reproduce the link commitment before executing any
-  // downloaded bytes. No second message from the operator is needed.
-  const publicKey = instructions.match(/Starter public key\s+([A-Za-z0-9_-]{43})/)[1]
   const code = hash => createHash('sha256').update(publicKey + '.' + hash).digest('base64url')
   assert.equal(url, origin + '/join/' + code(digest))
   assert.notEqual(url, origin + '/join/' + code(createHash('sha256').update(bytes).update('!').digest('hex')))
-  const installed = join(guest.cwd, 'downloaded.mjs')
+  const installed = join(guest.cwd, 'client.mjs')
   writeFileSync(installed, bytes, { flag: 'wx', mode: 0o600 })
   const partner = client(guest, installed)
   const stranger = client(other, source)
@@ -117,6 +118,7 @@ test('one share link takes a clean guest through consent, a reply and hangup', a
   assert.equal((await fetch(url + '.txt')).status, 410)
   const claimed = host.status(url)
   assert.equal(claimed.phase, 'pending')
+  assert.equal(partner.status(url).side, 'guest')
   assert.equal(claimed.guest.name, 'Maya')
   const { key } = claimed.guest
   assert.match(key, /^[A-Za-z0-9_-]{43}$/)
