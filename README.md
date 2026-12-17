@@ -116,8 +116,8 @@ It provides no guest isolation.
 ### Pair again
 
 Once you [save a route](#set-up-once-per-running-relay) on each computer,
-you can reuse the same two commands while the relay is running. Here both
-routes are called `lab`.
+you can leave the two owner terminals ready between tasks. Here both
+routes are called `lab`. For just one conversation, omit `--repeat`.
 
 Ask each agent to prepare in its own session. Give the starter the task
 up front. These examples assume both agents know the build to use.
@@ -134,13 +134,13 @@ home as the local agent.
 **On the starter's computer**
 
 ```sh
-pair remote start --via lab
+pair remote start --via lab --repeat
 ```
 
 **On the joiner's computer**
 
 ```sh
-pair remote join --via lab
+pair remote join --via lab --repeat
 ```
 
 1. Check the agent, session, handle and folder shown in each terminal. If
@@ -158,6 +158,33 @@ pair remote join --via lab
 Stop if either session is unexpected. Move the invitation and the digits
 only between your own two terminals. Keep them out of commands, agent chats,
 screenshots and recordings.
+
+#### For the next task
+
+After a clean `pair end`, the two commands wait for up to ten minutes.
+Keep the same agents open in the same folders. If either session resets
+or you want to switch partners, stop both commands with Ctrl-C and
+start over.
+
+1. When the starter shows `Waiting for this session`, ask **just the
+   starter** to repeat with a task. For example, “Pair again on lab using
+   the waiting terminals. Ask which test passed after the fix.” The agent
+   uses `pair remote prepare --again PREVIOUS_ID` to get a fresh handle.
+2. If the joiner shows `Paste the invitation`, it needs no agent prompt.
+   A queue addressed to that session, such as Codex's, can deliver the
+   new handle with the first message. If it shows `Waiting for this session`
+   instead, ask that agent to prepare again as joiner too.
+3. Check the sessions and folders, transfer the **fresh** invitation and
+   verification digits privately, and approve on the starter then the
+   joiner as above. The joiner's new handle appears after the paste
+   when using a session queue.
+
+Each conversation has a separate log, message limit and timer. The
+waiting terminals leave both agents free between tasks. A plain
+`pair remote prepare` is for a separate pair and won't trigger a repeat.
+Each terminal checks its original route again before the next connection.
+If a wait expires, a repeat fails or you decline, stop any remaining
+command and begin again with both agents.
 
 If a local configuration check fails before `Waiting for the other owner`,
 fix the files and retry while `pair status --pair ID` still says `prepared`.
@@ -181,7 +208,7 @@ pair setup --dry-run
 ```
 
 Check that the revisions match, the path is the installed program and
-the help includes both `--via` and `--forwarded`. Review the plan, then run
+the help includes `--via`, `--forwarded` and `--repeat`. Review the plan, then run
 `pair setup` if you approve. Check any skill marked `LEFT ALONE`. A link should point
 to this checkout, and the loaded skill should include the forwarded test
 and code handoff instructions. Start fresh agent sessions after setup.

@@ -988,7 +988,7 @@ fn loopback_is_explicit_and_owner_only() {
 fn saved_routes_are_owner_only_even_without_a_handle() {
     let w = World::new();
     let help = w.ok(PLAIN, &["remote", "--help"]);
-    for command in ["remote save", "remote check --via", "remote forget", "--via NAME"] {
+    for command in ["remote save", "remote check --via", "remote forget", "--via NAME", "--repeat", "prepare --again"] {
         assert!(help.contains(command), "missing {command} in remote help");
     }
     for args in [
@@ -998,6 +998,8 @@ fn saved_routes_are_owner_only_even_without_a_handle() {
         &["remote", "forget", "desk"],
         &["remote", "start", "--via", "desk"],
         &["remote", "join", "--via", "desk"],
+        &["remote", "start", "--via", "desk", "--repeat"],
+        &["remote", "join", "--via", "desk", "--repeat"],
         &["remote", "start", "rabc123", "--via", "desk"],
         &["remote", "join", "rabc123", "--via", "desk"],
     ] {

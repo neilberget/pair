@@ -27,6 +27,7 @@ Developer preview. Use two trusted sessions on computers you control.
 Use the same revision of pair on PATH in owner and agent shells. See the
 README for developer installation, skill and permission checks.
   pair remote prepare                      reserve this exact agent for ten minutes
+  pair remote prepare --again PREVIOUS_ID  request a fresh pair from a waiting owner
 
 Save a route once per running relay in private owner terminals.
   pair remote save NAME --loopback DIR       remember the starter's local relay
@@ -34,12 +35,18 @@ Save a route once per running relay in private owner terminals.
   pair remote check --via NAME               test a saved route without joining
   pair remote forget NAME                    remove just the local shortcut
 
-After both agents prepare, repeat the same two commands for each pair.
-  pair remote start [ID] --via NAME          create a fresh private invitation
-  pair remote join [ID] --via NAME           paste it at the hidden terminal prompt
+After both agents prepare, run these commands in the owner terminals.
+  pair remote start [ID] --via NAME [--repeat]   create a fresh private invitation
+  pair remote join [ID] --via NAME [--repeat]    paste it at the hidden terminal prompt
 Omit ID for the only fresh local session or choose from a numbered list.
 A route never saves a session or approval. Use a lowercase name like lab.
 If the relay changes, verify the new CA and save a new route.
+
+With --repeat, keep both terminals open after a clean finish. For ten minutes
+the starter waits for the same agent to prepare --again with its last ID.
+A joiner with a session-specific queue waits for a new invitation. Other
+joiners need prepare --again too. Check the sessions, verify a fresh code
+and approve both ends each time. Stop with Ctrl-C before changing sessions.
 
 You can also give the route directly.
   pair remote start [ID] --loopback DIR
@@ -62,7 +69,8 @@ Tests allow messages and agent wake-ups for up to 30 minutes.
 Leave both commands running. Ctrl-C stops.
 
 Use --pair ID on every say, listen, log, status and end. Use the ID from
-this side's prepare. A queue timeout leaves the handoff unconfirmed.
+this side's prepare or the new handle in a queued repeat. A queue timeout
+leaves the handoff unconfirmed.
 Read the log and do not resubmit. At 40 messages the starter's owner can run
 pair more --pair ID once to allow 80 total. This does not extend the timer.";
 
@@ -117,7 +125,11 @@ pub fn run(rest: Vec<String>) -> Result {
             out!("{HELP}");
             Ok(())
         }
-        "prepare" if args.is_empty() => prepare(),
+        "prepare" => match args {
+            [] => prepare(None),
+            [flag, previous] if flag == "--again" => prepare(Some(previous)),
+            _ => Err(HELP.into()),
+        },
         "start" | "join" => {
             owner()?;
             let role = if verb == "start" {
@@ -169,9 +181,12 @@ fn connect(role: Role, args: &[String]) -> Result {
     }
 
     interactive_output()?;
-    let (route, saved) = match flags {
-        [flag, name] if flag == "--via" => (Route::saved(name)?, true),
-        _ => (direct(flags)?, false),
+    let (route, saved, repeat) = match flags {
+        [flag, name] if flag == "--via" => (Route::saved(name)?, true, None),
+        [flag, name, again] if flag == "--via" && again == "--repeat" => {
+            (Route::saved(name)?, true, Some(name))
+        }
+        _ => (direct(flags)?, false, None),
     };
     if route.forwarded() && role == Role::Starter {
         return Err("a forwarded route can only join. Start on the relay computer".into());
@@ -183,19 +198,26 @@ fn connect(role: Role, args: &[String]) -> Result {
             "{e}. No preparation claimed. Restore the route and retry within the original ten minutes"
         ))?;
     }
+    if let Some(name) = repeat {
+        return bridge::repeat::run(p, role, name, route);
+    }
     bridge::run(&p.channel, role, Transport::Encrypted(route), &p.state)
 }
 
 fn inspect(role: Role, id: Option<&str>) -> Result<selection::Prepared> {
     let p = selection::select(id)?;
-    out!("{role:?} · {}", selection::describe(&p));
+    show(role, &p);
+    Ok(p)
+}
+
+fn show(role: Role, p: &selection::Prepared) {
+    out!("{role:?} · {}", selection::describe(p));
     if let Some(argv) = &p.state.push {
         out!("Push program {:?} · home {:?}", argv[0], p.state.home);
     }
     out!(
         "This agent may exchange text and wake another fully trusted session without asking again. Both agents can use their tools. Up to 40 messages (80 with your extension), 30 minutes. Ctrl-C stops."
     );
-    Ok(p)
 }
 
 // Unlike local pairing, a remote reservation cannot rely on nearest-process
@@ -219,14 +241,14 @@ fn identity() -> Result<Option<Me>> {
     Ok(me)
 }
 
-fn prepare() -> Result {
+fn prepare(previous: Option<&str>) -> Result {
     let me = identity()?.ok_or("prepare requires a recognized agent session")?;
     let _registry = store::registry_lock()?;
     if let Some(p) = crate::active(&me)? {
         return Err(format!("already in pair {}", p.id));
     }
     let bin = std::env::current_exe().map_err(|e| e.to_string())?;
-    let ch = Channel::create(&me)?;
+    let ch = Channel::create(&me, previous)?;
     let id = &ch.id;
     out!(
         "Prepared {id} for {}. Trusted sessions only. Build {bin:?}.",
@@ -235,9 +257,15 @@ fn prepare() -> Result {
     out!(
         "Check that pair on PATH is this build before using the commands below. Keep the same build and home throughout."
     );
-    out!(
-        "Give the owner {id}. They can omit it for an encrypted pair. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
-    );
+    if previous.is_some() {
+        out!(
+            "Give the owner {id} to check in the waiting --repeat terminal. Use this new handle for every command."
+        );
+    } else {
+        out!(
+            "Give the owner {id}. They can omit it for an encrypted pair. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
+        );
+    }
     out!(
         "Only the owner handles the relay, SSH tunnel, invitations and verification codes. Keep them out of agent messages."
     );
@@ -506,9 +534,17 @@ fn log(s: &State, args: &Args) -> Result {
     Ok(())
 }
 
-fn preview(ch: &Channel, i: usize, e: &Entry) -> String {
+fn preview(ch: &Channel, i: usize, e: &Entry, rejoined: bool) -> String {
     let n = i + 1;
-    let prefix = format!("[pair: remote #{n}] pair log {n} --pair {} · > ", ch.id);
+    let hint = if rejoined && i == 0 {
+        format!("New pair. Reply with pair say --pair {} 'TEXT'. ", ch.id)
+    } else {
+        String::new()
+    };
+    let prefix = format!(
+        "[pair: remote #{n}] {hint}pair log {n} --pair {} · > ",
+        ch.id
+    );
     let text = e
         .message
         .request
@@ -553,7 +589,7 @@ fn listen(ch: &Channel, mut args: Args, me: &Me) -> Result {
             }
             for (i, e) in s.chat.log.iter().enumerate() {
                 if Some(e.message.author) != s.role && e.handoff == Handoff::Waiting {
-                    out!("{}", preview(ch, i, e));
+                    out!("{}", preview(ch, i, e, false));
                     ch.update(|s| {
                         s.chat.log[i].handoff = Handoff::Shown;
                         Ok(())

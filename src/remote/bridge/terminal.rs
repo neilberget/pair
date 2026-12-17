@@ -44,7 +44,7 @@ pub fn choose(prompt: &str) -> crate::Result<String> {
         .map_err(|e| e.to_string())
 }
 
-fn read_line(
+pub(super) fn read_line(
     mut ws: Option<&mut Client>,
     prompt: &str,
     hide: bool,

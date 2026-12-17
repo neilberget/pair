@@ -44,7 +44,7 @@ impl Pipe {
 
 // Keep the same forwarded port for checks, preflights and both conversations.
 // Let the clients decide how many TLS connections they need.
-fn with_forward(relay: u16, run: impl FnOnce(&str, &AtomicU16) + Send) {
+pub(super) fn with_forward(relay: u16, run: impl FnOnce(&str, &AtomicU16) + Send) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
@@ -75,7 +75,7 @@ impl Drop for Pipe {
     }
 }
 
-fn trust(w: &World, dir: &Path) -> PathBuf {
+pub(super) fn trust(w: &World, dir: &Path) -> PathBuf {
     let join = w.home.join("trust");
     fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
     fs::copy(dir.join("ca.der"), join.join("ca.der")).unwrap();

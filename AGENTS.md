@@ -26,6 +26,9 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - `src/store.rs`: the files in `~/.local/state/pair/` (layout at the top) and locks
 - `src/remote/`: same-owner Unix socket and encrypted tests. Keep its snapshot,
   session checks and wake receipts separate from ordinary local pairs.
+  `route.rs` checks saved routes and `selection.rs` offers fresh preparations.
+  `bridge/repeat.rs` waits for another task in the same owner terminals.
+  Only a fresh invitation, private verification and both approvals can connect it.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.

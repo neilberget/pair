@@ -29,7 +29,9 @@ fn invite(room: &Room, secret: &Key) -> Zeroizing<String> {
     token
 }
 
-fn parse_invite(token: &str) -> io::Result<(Room, Zeroizing<Key>)> {
+pub(super) type Invitation = (Room, Zeroizing<Key>);
+
+pub(super) fn parse_invite(token: &str) -> io::Result<Invitation> {
     let bad = || io::Error::other("invalid invitation");
     let hex = token
         .trim_matches(' ')
@@ -343,6 +345,7 @@ pub(super) fn run(
     bridge: &mut Bridge<'_>,
     config: Route,
     key: Option<Zeroizing<Key>>,
+    invitation: Option<Invitation>,
 ) -> io::Result<()> {
     let ch = bridge.ch;
     out!("wss://localhost:{} · Ctrl-C stops.", config.port());
@@ -357,7 +360,10 @@ pub(super) fn run(
             )
         }
         Role::Joiner => {
-            let (room, key) = parse_invite(&ask(ch, None, "Paste the invitation (hidden)", true)?)?;
+            let (room, key) = match invitation {
+                Some(i) => i,
+                None => parse_invite(&ask(ch, None, "Paste the invitation (hidden)", true)?)?,
+            };
             (room, key, Packet::Join(room))
         }
     };

@@ -15,9 +15,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct SavedRoute {
+pub(super) struct SavedRoute {
     dir: PathBuf,
     forwarded: bool,
     port: u16,
@@ -56,6 +56,20 @@ fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 impl Route {
+    pub fn pin(&self) -> SavedRoute {
+        self.saved.clone()
+    }
+
+    pub fn reopen(name: &str, original: &SavedRoute) -> Result<Self> {
+        let route = Self::saved(name)?;
+        if route.saved != *original {
+            return Err("saved route changed. Start a new pair".into());
+        }
+        route.describe();
+        route.check()?;
+        Ok(route)
+    }
+
     pub fn load(dir: &Path, forwarded: Option<u16>) -> io::Result<Self> {
         // A trailing slash would otherwise dereference a directory symlink.
         let dir = dir.components().as_path();

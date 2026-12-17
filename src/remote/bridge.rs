@@ -2,6 +2,7 @@
 //! NOT an authenticated transport. Only the two live processes can resume.
 mod loopback;
 mod noise;
+pub(super) mod repeat;
 mod terminal;
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
 use crate::{Result, agents, store::at};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, ErrorKind, Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
@@ -111,7 +112,11 @@ pub(super) enum Transport<'a> {
 // Complete local setup before consuming the exact preparation the owner saw.
 enum Ready {
     Socket(Socket),
-    Encrypted(Route, Option<zeroize::Zeroizing<pair_wire::Key>>),
+    Encrypted(
+        Route,
+        Option<zeroize::Zeroizing<pair_wire::Key>>,
+        Option<loopback::Invitation>,
+    ),
 }
 
 struct Socket {
@@ -204,6 +209,7 @@ struct Bridge<'a> {
     peer: Option<[u8; 16]>,
     push: Option<Vec<String>>,
     session: String,
+    rejoined: bool,
     start: Option<Instant>,
     agreed_start: Option<u64>,
     finish_warnings: Vec<String>,
@@ -216,17 +222,14 @@ pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: 
     if push != prepared.push || home != prepared.home {
         return Err("push program or agent home differs from the prepared session".into());
     }
-    let mut instance = [0; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut instance))
-        .map_err(|e| e.to_string())?;
+    let instance = pair_wire::random().map_err(|e| e.to_string())?;
     let transport = match transport {
         Transport::Socket(path) => Ready::Socket(Socket::open(Path::new(path), role)?),
         Transport::Encrypted(route) => {
             let key = (role == Role::Starter)
                 .then(|| route.credential())
                 .transpose()?;
-            Ready::Encrypted(route, key)
+            Ready::Encrypted(route, key, None)
         }
     };
     // SAFETY: only this single-threaded foreground process installs the
@@ -243,13 +246,27 @@ pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: 
         s.role = Some(role);
         Ok(())
     })?;
+    serve(ch, role, transport, &prepared.session, push, instance)
+}
+
+// The caller holds the bridge lock and has just validated the local push
+// configuration. Both paths get a completely new bridge for each claim.
+fn serve(
+    ch: &Channel,
+    role: Role,
+    transport: Ready,
+    session: &str,
+    push: Option<Vec<String>>,
+    instance: [u8; 16],
+) -> Result {
     let mut bridge = Bridge {
         ch,
         role,
         instance,
         peer: None,
         push,
-        session: prepared.session.clone(),
+        session: session.to_owned(),
+        rejoined: matches!(transport, Ready::Encrypted(_, _, Some(_))),
         start: None,
         agreed_start: None,
         finish_warnings: Vec::new(),
@@ -257,8 +274,10 @@ pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: 
     out!("Waiting for the other owner.");
     let result = match transport {
         Ready::Socket(socket) => bridge.serve(socket),
-        Ready::Encrypted(route, key) => loopback::run(&mut bridge, route, key)
-            .map_err(|e| format!("encrypted bridge stopped: {e}")),
+        Ready::Encrypted(route, key, invitation) => {
+            loopback::run(&mut bridge, route, key, invitation)
+                .map_err(|e| format!("encrypted bridge stopped: {e}"))
+        }
     };
     ch.update(|s| {
         s.close("bridge stopped");
@@ -528,9 +547,9 @@ impl Bridge<'_> {
             let id = e.message.request.id;
             let warning = match e.handoff {
                 Handoff::Failed => format!("Request {id} stored but peer wake failed."),
-                Handoff::Dispatching => format!(
-                    "Request {id} stored but peer wake unconfirmed. Do not resubmit."
-                ),
+                Handoff::Dispatching => {
+                    format!("Request {id} stored but peer wake unconfirmed. Do not resubmit.")
+                }
                 _ => continue,
             };
             // A stalled warning queue must not hold up the final receipts.
@@ -581,7 +600,7 @@ impl Bridge<'_> {
             if let Some(i) = s.next_incoming() {
                 let e = &mut s.chat.log[i];
                 e.handoff = Handoff::Dispatching;
-                return Ok(Some((Some(i), preview(self.ch, i, e))));
+                return Ok(Some((Some(i), preview(self.ch, i, e, self.rejoined))));
             }
             if !s.chat.finishing && !s.notices.is_empty() {
                 return Ok(Some((None, format!("[pair] {}", s.notices.remove(0)))));

@@ -80,6 +80,7 @@ fn unusable(s: &State) -> Option<&str> {
     match &s.ended {
         Some(why) => Some(why),
         None if s.role.is_some() || s.started.is_some() => Some("already in use"),
+        None if s.repeat_of.is_some() => Some("reserved for a waiting --repeat terminal"),
         None => None,
     }
 }
@@ -158,6 +159,7 @@ mod tests {
             prepared("r000002", 40, |s| s.close("preparation expired")),
             prepared("r000003", 30, |s| s.role = Some(super::super::Role::Joiner)),
             prepared("r000004", 20, |_| {}),
+            prepared("r000005", 50, |s| s.repeat_of = Some("r000000".into())),
         ];
         assert_eq!(
             ids(&fresh(all.into_iter().map(Ok)).unwrap()),
