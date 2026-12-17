@@ -65,12 +65,14 @@ fn prepare(w: &World, who: &[(&str, &str)]) -> String {
 }
 
 struct Lab {
+    // Drop in declaration order. Stop both children before World removes
+    // their state, including when a test leaves one bridge reconnecting.
+    left: Owner,
+    right: Owner,
     a: World,
     b: World,
     x: String,
     y: String,
-    left: Owner,
-    right: Owner,
 }
 
 impl Lab {
