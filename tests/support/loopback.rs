@@ -190,8 +190,15 @@ struct Trial {
 
 impl Trial {
     fn new(hook: impl Fn(&mut Packet) + Send + Sync + 'static) -> Self {
+        Self::with_starter(CLAUDE, hook)
+    }
+
+    fn with_starter(
+        starter: &[(&str, &str)],
+        hook: impl Fn(&mut Packet) + Send + Sync + 'static,
+    ) -> Self {
         let (a, b) = (World::new(), World::new());
-        let (x, y) = (prepare(&a, CLAUDE), prepare(&b, CODEX));
+        let (x, y) = (prepare(&a, starter), prepare(&b, CODEX));
         let server = Server::new(&a, hook);
         let mut left = Screen::open(&a, "start", &x, &server.dir);
         let mut right = Screen::open(&b, "join", &y, &server.dir);

@@ -206,6 +206,7 @@ struct Bridge<'a> {
     session: String,
     start: Option<Instant>,
     agreed_start: Option<u64>,
+    finish_warnings: Vec<String>,
 }
 
 pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: &State) -> Result {
@@ -251,6 +252,7 @@ pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: 
         session: prepared.session.clone(),
         start: None,
         agreed_start: None,
+        finish_warnings: Vec::new(),
     };
     out!("Waiting for the other owner.");
     let result = match transport {
@@ -264,11 +266,16 @@ pub(super) fn run(ch: &Channel, role: Role, transport: Transport<'_>, prepared: 
     })?;
     let s = ch.read()?;
     if s.ended.as_deref() == Some("finished")
-        && !s.ended_here
+        && (!s.ended_here || !bridge.finish_warnings.is_empty())
         && bridge.push.is_some()
         && !STOP.load(Ordering::Relaxed)
     {
-        bridge.push(&format!("[pair] {} ended · finished", ch.id), true);
+        let mut notice = format!("[pair] {} ended · finished", ch.id);
+        for warning in &bridge.finish_warnings {
+            notice.push(' ');
+            notice.push_str(warning);
+        }
+        bridge.push(&notice, true);
     }
     super::summary(&s);
     result
@@ -395,7 +402,7 @@ impl Bridge<'_> {
                 let progress = Progress::at(&s);
                 let changed = last.as_ref() != Some(&progress)
                     || s.retry_notice
-                    || (self.push.is_some() && !s.notices.is_empty());
+                    || (self.push.is_some() && !s.chat.finishing && !s.notices.is_empty());
                 let due = F::HEARTBEAT.is_none_or(|interval| peer.elapsed() >= interval);
                 if self.role == Role::Joiner && (changed || due || s.chat.finishing) {
                     stream.send(&Frame::Report(s.chat.report()))?;
@@ -474,7 +481,7 @@ impl Bridge<'_> {
         }
     }
 
-    fn round(&self, s: &mut State, frame: Frame) -> Result<(Option<Update>, bool)> {
+    fn round(&mut self, s: &mut State, frame: Frame) -> Result<(Option<Update>, bool)> {
         if s.ended.is_some() {
             return Ok((None, true));
         }
@@ -519,12 +526,20 @@ impl Bridge<'_> {
                 continue;
             }
             let id = e.message.request.id;
-            match e.handoff {
-                Handoff::Failed => s.notice(format!("Request {id} stored but peer wake failed.")),
-                Handoff::Dispatching => s.notice(format!(
+            let warning = match e.handoff {
+                Handoff::Failed => format!("Request {id} stored but peer wake failed."),
+                Handoff::Dispatching => format!(
                     "Request {id} stored but peer wake unconfirmed. Do not resubmit."
-                )),
-                _ => {}
+                ),
+                _ => continue,
+            };
+            // A stalled warning queue must not hold up the final receipts.
+            // The log already contains the handoff. Include late warnings
+            // in the single end notice after both sides finish.
+            if self.push.is_some() && s.chat.finishing {
+                self.finish_warnings.push(warning);
+            } else {
+                s.notice(warning);
             }
         }
         if !at_limit && s.chat.peer_stored == s.chat.limit() && !s.chat.finishing {
@@ -568,7 +583,7 @@ impl Bridge<'_> {
                 e.handoff = Handoff::Dispatching;
                 return Ok(Some((Some(i), preview(self.ch, i, e))));
             }
-            if !s.notices.is_empty() {
+            if !s.chat.finishing && !s.notices.is_empty() {
                 return Ok(Some((None, format!("[pair] {}", s.notices.remove(0)))));
             }
             Ok(None)

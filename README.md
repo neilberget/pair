@@ -274,7 +274,8 @@ Wait for confirmation on both sides before sending message 41.
 
 Check `pair status --pair ID` for delivery. An encrypted bridge waits up to
 five seconds for a queue command, shortened to two seconds while finishing.
-A timeout or interruption leaves the handoff unconfirmed. It may already have reached the agent. Read the numbered
+A timeout or interruption leaves the handoff unconfirmed. The message
+may already have reached the agent. Read the numbered
 entry with `pair log N --pair ID`. The bridge never retries the wake,
 and the sender should not resubmit the message.
 
@@ -292,8 +293,10 @@ the tunnel still points to the same running relay. A lost room requires
 a new pair.
 
 `pair end --pair ID` freezes sends and gives pending messages ten seconds
-to finish. Ctrl-C stops the local bridge immediately. A disconnected peer
-can take up to five minutes to give up. A stopped bridge cannot resume.
+to finish. For agents with push notifications, the bridge includes late
+handoff warnings in the end notice after the final receipts. Ctrl-C stops
+the local bridge immediately. A disconnected peer can take up to five
+minutes to give up. A stopped bridge cannot resume.
 Both homes retain plaintext logs under `~/.local/state/pair/remote/ID/`.
 
 ### Without a saved route

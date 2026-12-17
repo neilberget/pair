@@ -414,8 +414,23 @@ exec sleep 30"#,
 }
 
 #[test]
-fn finishing_drains_the_last_message_even_if_two_queue_calls_hang() {
-    let mut t = Trial::active(|_| {});
+fn finishing_drains_the_last_message_even_if_both_queues_hang() {
+    let mut t = Trial::with_starter(CODEX, |_| {});
+    // The starter's warning queue may also stall. Snapshot when the
+    // warning arrives so the ordering assertion doesn't depend on timing.
+    t.a.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+case "$*" in
+    *"wake unconfirmed"*)
+        cp "$HOME"/.local/state/pair/remote/*/state.json "$HOME/at-warning"
+        exec sleep 30 ;;
+esac"#,
+    );
+    t.verify();
+    t.first_approval();
+    t.connect();
+    wait(|| t.a.read("codex-calls").contains("Connected."));
     t.b.script(
         "codex",
         r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
@@ -426,7 +441,7 @@ case "$*" in
 esac"#,
     );
     // Hold the first wake until a busy send earns the joiner a readiness notice.
-    let first = submit(&t.a, CLAUDE, &t.x, "first");
+    let first = submit(&t.a, CODEX, &t.x, "first");
     wait(|| t.b.read("codex-calls").contains("first"));
     let mine = submit(&t.b, CODEX, &t.y, "mine");
     wait(|| snapshot(&t.b, &t.y)["chat"]["pending"].is_object());
@@ -439,17 +454,22 @@ esac"#,
 
     // Neither the notice nor the last message's wake returns. Two full
     // five-second waits would exhaust the starter's entire finish window.
-    let last = submit(&t.a, CLAUDE, &t.x, MARKER);
+    let last = submit(&t.a, CODEX, &t.x, MARKER);
     wait(|| snapshot(&t.a, &t.x)["chat"]["pending"].is_object());
-    t.a.ok(CLAUDE, &["end", "--pair", &t.x]);
+    t.a.ok(CODEX, &["end", "--pair", &t.x]);
     assert!(last.wait_with_output().unwrap().status.success());
-    t.finished();
-    for (w, who, id) in [(&t.a, CLAUDE, &t.x), (&t.b, CODEX, &t.y)] {
-        let log = w.ok(who, &["log", "--pair", id]);
+    t.right.exit(true);
+    t.left.exit(true);
+    let at_warning: serde_json::Value = serde_json::from_str(&t.a.read("at-warning")).unwrap();
+    assert_eq!(at_warning["ended"], "finished");
+    for (w, id) in [(&t.a, &t.x), (&t.b, &t.y)] {
+        let log = w.ok(CODEX, &["log", "--pair", id]);
+        assert!(log.contains("ended · finished"), "{log}");
         assert_eq!(log.matches(MARKER).count(), 1);
         assert!(log.contains("peer-stored · handoff unconfirmed"), "{log}");
     }
     assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+    assert_eq!(t.a.read("codex-calls").matches("wake unconfirmed").count(), 1);
 }
 
 #[test]
