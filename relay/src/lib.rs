@@ -1,7 +1,10 @@
 //! Foreground loopback relay. No plaintext protocol or conversation storage.
 mod rooms;
 use pair_wire::{Packet, Socket, random, read, send};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
 use rooms::Rooms;
 use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
 use std::{
@@ -23,25 +26,37 @@ use tungstenite::{Message, accept_with_config};
 const POLL: Duration = Duration::from_millis(10);
 const PING: Duration = Duration::from_secs(15);
 
-fn certificates(host: &str) -> io::Result<(Vec<u8>, ServerConfig)> {
+const CA_NAME: &str = "pair test relay CA";
+
+/// The CA and the certificate it signed for `host`, with that one's key. Their
+/// subjects must differ. OpenSSL takes a certificate whose issuer has its own
+/// name for a self-signed one, and never looks for the CA.
+fn issue(host: &str) -> Result<(Certificate, Certificate, KeyPair), rcgen::Error> {
     let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, CA_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages.push(KeyUsagePurpose::KeyCertSign);
-    let key = KeyPair::generate().map_err(io::Error::other)?;
-    let ca = params.self_signed(&key).map_err(io::Error::other)?;
+    let key = KeyPair::generate()?;
+    let ca = params.self_signed(&key)?;
     let issuer = Issuer::new(params, key);
-    let server_key = KeyPair::generate().map_err(io::Error::other)?;
-    let cert = CertificateParams::new(vec![host.into()])
-        .map_err(io::Error::other)?
-        .signed_by(&server_key, &issuer)
-        .map_err(io::Error::other)?;
+    let mut params = CertificateParams::new(vec![host.into()])?;
+    params.distinguished_name.push(DnType::CommonName, host);
+    // OpenSSL's strict mode asks for it.
+    params.use_authority_key_identifier_extension = true;
+    let key = KeyPair::generate()?;
+    let cert = params.signed_by(&key, &issuer)?;
+    Ok((ca, cert, key))
+}
+
+fn certificates(host: &str) -> io::Result<(Vec<u8>, ServerConfig)> {
+    let (ca, cert, key) = issue(host).map_err(io::Error::other)?;
     let config = ServerConfig::builder_with_provider(pair_wire::provider())
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .map_err(io::Error::other)?;
     Ok((ca.der().to_vec(), config))
@@ -238,6 +253,19 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ca_and_its_certificate_have_different_names() {
+        let (ca, cert, _) = issue("localhost").unwrap();
+        let count = |cert: &Certificate, name: &str| {
+            let der = cert.der().windows(name.len());
+            der.filter(|part| *part == name.as_bytes()).count()
+        };
+        // Issuer and subject, then just the issuer.
+        assert_eq!((count(&ca, CA_NAME), count(&cert, CA_NAME)), (2, 1));
+        // Subject and alternative name. Clients check the second.
+        assert_eq!(count(&cert, "localhost"), 2);
+    }
 
     #[test]
     fn wrong_hostname_under_the_correct_ca_is_refused() {
