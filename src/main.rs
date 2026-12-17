@@ -58,7 +58,7 @@ is typed into a terminal, so a message can never answer a permission prompt.
                          give the agents on this computer the pair skill, and let
                          them run the commands above except `more` without asking
   pair setup --undo      take back what setup added
-  pair remote --help     experimental two-home test on this computer only.
+  pair remote --help     test a socket or encrypted loopback on one computer.
                          Remote commands require separate approval.
 
   --pair ID    use this pair (also reads the log of one that has ended)

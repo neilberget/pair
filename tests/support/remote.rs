@@ -480,3 +480,6 @@ fn cannot_redirect_a_prepared_push_or_use_a_shared_socket_directory() {
     assert!(denied("CODEX_HOME", "").contains("private socket directory"));
     assert!(w.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
 }
+
+#[path = "loopback.rs"]
+mod loopback;

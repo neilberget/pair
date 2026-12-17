@@ -1,5 +1,9 @@
 //! Foreground owner bridge. The Unix socket is a same-user test fixture,
 //! NOT an authenticated transport. Only the two live processes can resume.
+mod loopback;
+mod noise;
+mod terminal;
+
 use super::{
     preview,
     protocol::{Handoff, Report, Role, Update},
@@ -62,6 +66,32 @@ fn receive(stream: &mut impl Read) -> io::Result<Frame> {
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes)?;
     serde_json::from_slice(&bytes).map_err(|_| io::Error::from(ErrorKind::InvalidData))
+}
+
+trait Frames {
+    fn send(&mut self, frame: &Frame) -> io::Result<()>;
+    fn receive(&mut self) -> io::Result<Frame>;
+}
+
+impl Frames for UnixStream {
+    fn send(&mut self, frame: &Frame) -> io::Result<()> {
+        send(self, frame)
+    }
+    fn receive(&mut self) -> io::Result<Frame> {
+        receive(self)
+    }
+}
+
+fn recoverable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::ConnectionAborted
+    )
 }
 
 struct Socket {
@@ -134,9 +164,10 @@ struct Bridge<'a> {
     push: Option<Vec<String>>,
     session: String,
     start: Option<Instant>,
+    agreed_start: Option<u64>,
 }
 
-pub fn run(ch: &Channel, role: Role, path: &str, prepared: &State) -> Result {
+pub fn run(ch: &Channel, role: Role, path: &str, encrypted: bool, prepared: &State) -> Result {
     let _lifetime = ch.exclusive("bridge")?.ok_or("bridge already running")?;
     let agent = agents::named(&prepared.agent)?;
     let (push, home) = state::push_config(&agent)?;
@@ -147,7 +178,11 @@ pub fn run(ch: &Channel, role: Role, path: &str, prepared: &State) -> Result {
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut instance))
         .map_err(|e| e.to_string())?;
-    let socket = Socket::open(Path::new(path), role)?;
+    let socket = if encrypted {
+        None
+    } else {
+        Some(Socket::open(Path::new(path), role)?)
+    };
     // SAFETY: only this single-threaded foreground process installs the
     // handler. The handler performs just an atomic store.
     unsafe {
@@ -170,9 +205,14 @@ pub fn run(ch: &Channel, role: Role, path: &str, prepared: &State) -> Result {
         push,
         session: prepared.session.clone(),
         start: None,
+        agreed_start: None,
     };
     out!("Waiting for the other owner.");
-    let result = bridge.serve(socket);
+    let result = match socket {
+        Some(socket) => bridge.serve(socket),
+        None => loopback::run(&mut bridge, Path::new(path))
+            .map_err(|e| format!("loopback stopped: {e}")),
+    };
     ch.update(|s| {
         s.close("bridge stopped");
         Ok(())
@@ -228,24 +268,8 @@ impl Bridge<'_> {
             };
             match self.exchange(&mut stream) {
                 Ok(()) => return Ok(()),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::UnexpectedEof
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::TimedOut
-                            | ErrorKind::WouldBlock
-                            | ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    self.ch.update(|s| {
-                        if s.started.is_some() && s.ended.is_none() && s.lost.is_none() {
-                            s.lost = Some(now());
-                            out!("Disconnected. Sends paused.");
-                        }
-                        Ok(())
-                    })?;
+                Err(e) if recoverable(&e) => {
+                    self.disconnected()?;
                     sleep(TICK);
                 }
                 Err(e) => return Err(format!("bridge stopped: {e}")),
@@ -254,7 +278,17 @@ impl Bridge<'_> {
         Ok(())
     }
 
-    fn exchange(&mut self, stream: &mut (impl Read + Write)) -> io::Result<()> {
+    fn disconnected(&self) -> Result {
+        self.ch.update(|s| {
+            if s.started.is_some() && s.ended.is_none() && s.lost.is_none() {
+                s.lost = Some(now());
+                out!("Disconnected. Sends paused.");
+            }
+            Ok(())
+        })
+    }
+
+    fn exchange(&mut self, stream: &mut UnixStream) -> io::Result<()> {
         let invalid = || io::Error::from(ErrorKind::InvalidData);
         send(
             stream,
@@ -276,16 +310,35 @@ impl Bridge<'_> {
             return Err(invalid());
         }
         self.peer = Some(instance);
+        self.converse(stream)
+    }
+
+    // Only a local socket with a recognized greeting or a mutually approved
+    // Noise channel can reach this point.
+    fn converse(&mut self, stream: &mut impl Frames) -> io::Result<()> {
+        let result = self.rounds(stream);
+        // Interrupts also wake a blocked encrypted read. Only Stop may go
+        // out after a local cancellation, and only over the current channel.
+        if self.stopped().map_err(io::Error::other)? {
+            let state = self.ch.read().map_err(io::Error::other)?;
+            if !matches!(state.ended.as_deref(), Some("peer stopped" | "finished")) {
+                let _ = stream.send(&Frame::Stop);
+            }
+            return Ok(());
+        }
+        result
+    }
+
+    fn rounds(&mut self, stream: &mut impl Frames) -> io::Result<()> {
         loop {
             if self.stopped().map_err(io::Error::other)? {
-                let _ = send(stream, &Frame::Stop);
                 return Ok(());
             }
             if self.role == Role::Joiner {
                 let report = self.ch.read().map_err(io::Error::other)?.chat.report();
-                send(stream, &Frame::Report(report))?;
+                stream.send(&Frame::Report(report))?;
             }
-            let frame = receive(stream)?;
+            let frame = stream.receive()?;
             if matches!(frame, Frame::Stop) {
                 self.ch
                     .update(|s| {
@@ -300,11 +353,10 @@ impl Bridge<'_> {
                 .update(|s| self.round(s, frame))
                 .map_err(io::Error::other)?;
             if self.stopped().map_err(io::Error::other)? {
-                let _ = send(stream, &Frame::Stop);
                 return Ok(());
             }
             if let Some(reply) = reply {
-                send(stream, &Frame::Update(reply))?;
+                stream.send(&Frame::Update(reply))?;
             }
             if self.start.is_none() {
                 self.start = Some(Instant::now());
@@ -348,7 +400,7 @@ impl Bridge<'_> {
             _ => return Err("unexpected peer record".into()),
         };
         if s.started.is_none() {
-            s.started = Some(now());
+            s.started = Some(self.agreed_start.unwrap_or_else(now));
             if self.role == Role::Starter {
                 s.notice(format!(
                     "Connected. Send the first task with pair say --pair {} 'TEXT'.",

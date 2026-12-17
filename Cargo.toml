@@ -8,6 +8,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
+pair-wire.workspace = true
+zeroize.workspace = true
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
@@ -19,3 +22,15 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace]
+members = ["relay", "wire"]
+
+[workspace.dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+tungstenite = "0.30"
+pair-wire = { path = "wire" }
+zeroize = "1.9"
+
+[dev-dependencies]
+pair-relay = { path = "relay", features = ["test-hooks"] }

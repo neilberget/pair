@@ -909,3 +909,16 @@ fn the_record_overwrites_no_other_file() {
 
 #[path = "support/remote.rs"]
 mod remote;
+
+#[test]
+fn loopback_is_explicit_and_owner_only() {
+    let w = World::new();
+    let help = w.ok(PLAIN, &["remote", "--help"]);
+    assert!(help.contains("--loopback DIR") && help.contains("--socket PATH"));
+    for verb in ["start", "join"] {
+        let args = ["remote", verb, "rabc123", "--loopback", "/tmp"];
+        assert!(w.run(CODEX, &args).err.contains("owner terminal"));
+        assert!(w.run(PLAIN, &args).err.contains("terminal"));
+        assert_ne!(w.run(CODEX, &[verb, "--loopback", "/tmp"]).code, 0);
+    }
+}

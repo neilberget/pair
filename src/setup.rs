@@ -225,7 +225,7 @@ fn add(dry: bool, only: &[String]) -> Result {
     out!(
         "\nWith these rules an agent can, without asking you: open another agent and give it a task, and\n\
          exchange messages with it. The other agent works under its own permissions, and what it reads may go\n\
-         to its AI provider. In a socket test, say can also reach the session you connect.\n\
+         to its AI provider. In a socket or loopback test, say reaches the session you approve.\n\
          The rules exclude pair remote, pair more and pair setup."
     );
     match (dry, changes) {

@@ -107,39 +107,88 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <details>
 <summary>Developer preview · test remote pairing on one computer</summary>
 
-This checkout can simulate two machines using a private Unix socket. It
-only supports two fully trusted sessions you own. Both keep their normal
-tools and can influence one another. There is no encryption, guest
-isolation or network connection in this experiment.
+Use two fully trusted sessions you own. Both keep their tools, can wake
+one another and can send text without asking again. This experiment
+supports **one computer**. It provides no guest isolation.
 
-1. Build with `cargo build --locked`. Use the same build in every shell,
-   including the agents' shells. Older builds cannot see reservations.
-2. Ask each session to run `pair remote prepare`. It may need permission
-   to write state outside its sandbox. Each gets its own local handle.
-3. In a separate owner terminal run `mktemp -d /tmp/pair.XXXXXX`.
-   Use that same directory and the respective handles in two owner terminals.
-   Keep each terminal in the same environment as its agent, including its
-   home directory and any custom agent home.
+Build from this checkout. Use the same build everywhere. An older
+`pair` cannot see a session reservation.
 
-   ```sh
-   pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
-   pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
-   ```
+```sh
+cargo build --locked --workspace
+echo "$PWD/target/debug/pair"
+```
 
-   Inspect the session and folder in each terminal. Repeat each command
-   with `--approve` within ten minutes. Both stay in the foreground.
-   Approval lets each agent exchange messages and wake its partner
-   without further prompts. Neither owner command is allowed by `pair setup`.
-4. The starter gets a ready notice. Each agent uses its **own** handle
-   on every command, including `pair say --pair ID 'TEXT'` and
-   `pair status --pair ID`. Allow up to 8 KiB per message. At 40 messages
-   the starter's owner can run `pair more --pair ID` once for 80 total.
+**Choose one test** and set it up before asking the agents to prepare.
+Keep owner terminals private, outside the agents' panes. For the encrypted
+test, in a separate owner terminal from this checkout, run
 
-`pair end --pair ID` freezes sends and gives pending messages up to ten
-seconds to finish. Ctrl-C stops the local bridge immediately. The other
-side can take up to five minutes to detect a lost peer and give up.
-The pair expires after 30 minutes. A stopped bridge cannot be resumed.
-Plaintext logs remain under `~/.local/state/pair/remote/ID/`.
+```sh
+lab=$(mktemp -d /tmp/pair.XXXXXX)
+echo "$lab/relay"
+target/debug/pair-relay "$lab/relay"
+```
+
+Leave the relay running. It binds only to `127.0.0.1` on a random port.
+It creates a private directory with the port, a temporary CA certificate
+and a creation key. No system trust settings change.
+
+For the **plaintext Unix socket** test, just run
+`mktemp -d /tmp/pair.XXXXXX`. Use the same absolute path inside that
+private directory in both commands below.
+
+**Prepare both agents.** Give each the absolute path printed by the build
+step and ask it to use that executable for every command, starting with
+`remote prepare`. Each may need permission to write local state. Each gets
+a different handle. Finish setup, including both approvals, within ten
+minutes of preparation.
+
+**Connect from two owner terminals.** Start in this checkout, outside
+the agents, with the same home and any custom agent home as the respective
+agent. Substitute the printed directory and each local handle. Run one
+command per terminal for the transport you chose.
+
+Encrypted loopback
+
+```sh
+target/debug/pair remote start FIRST_ID --loopback /tmp/pair.XXXXXX/relay
+target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
+```
+
+1. Paste the starter's one-use `pair1.` invitation at the joiner's hidden
+   prompt. Keep it and the verification code out of commands, agent
+   conversations, screenshots and terminal recordings.
+2. Copy all 32 verification digits directly from the starter to the
+   joiner's second prompt. Check **in the join terminal** that it reports
+   a match. Stop if either session or claim is unexpected.
+3. Inspect the agent, project, time and budget. Approve on the
+   starter, then on the joiner. Both commands stay in the foreground.
+   A failed setup requires fresh preparations and a new invitation.
+
+The relay sees room IDs, roles, timing and sizes. Noise encrypts messages
+between the bridges. This is a development test with no independent
+security audit. Stop the relay with Ctrl-C after the test and discard its
+temporary directory. A new run needs a new directory.
+
+Plaintext Unix socket
+
+```sh
+target/debug/pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
+target/debug/pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
+```
+
+Inspect each command, then repeat it with `--approve`. Leave both running.
+
+**With either transport**, wait for the starter's ready notice. Each agent
+uses its own handle with `pair say --pair ID 'TEXT'` and
+`pair status --pair ID`. Each message can carry up to 8 KiB. At 40 messages
+the starter's owner can run `target/debug/pair more --pair ID` once for 80 total.
+The test lasts at most 30 minutes.
+
+`pair end --pair ID` freezes sends and gives pending messages ten seconds
+to finish. Ctrl-C stops the local bridge immediately. A disconnected peer
+can take up to five minutes to give up. A stopped bridge cannot resume.
+Both homes retain plaintext logs under `~/.local/state/pair/remote/ID/`.
 </details>
 
 <details>
@@ -191,7 +240,7 @@ wake = "exit"
 
 ## Working on pair
 
-`scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
+`scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test --workspace` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
 
 ## License
 

@@ -8,8 +8,8 @@ person's computer or network belongs in it.
 ## Commands
 
 ```bash
-cargo test                                     # 4 unit tests, the rest run the real command
-cargo clippy --all-targets -- -D warnings      # CI refuses warnings
+cargo test --workspace                         # unit tests and real CLI tests
+cargo clippy --workspace --all-targets -- -D warnings      # CI refuses warnings
 scripts/dev-install.sh                         # build, install to ~/bin, link the skill
 ```
 
@@ -24,15 +24,20 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - `src/setup.rs`: `pair setup`, which edits other programs' settings
 - `src/rex.rs`: opening a pane in the Rex terminal, and finding our own
 - `src/store.rs`: the files in `~/.local/state/pair/` (layout at the top) and locks
-- `src/remote/`: same-owner Unix socket experiment. Keep its snapshot,
+- `src/remote/`: same-owner Unix socket and encrypted loopback tests. Keep its snapshot,
   session checks and wake receipts separate from ordinary local pairs.
+- `wire/`: bounded routing packets and TLS client. `relay/`: separate
+  loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
+  The relay must never need an invitation or an application decryption key.
 - `skill/pair/SKILL.md`: what agents are told. Also compiled into the program
 - `install.sh`: template of the public installer. It refuses to run until
   `scripts/stamp-installer.sh` has filled in a version and checksums
 - `tests/cli.rs`: each test has its own home folder in `/tmp`, with stand-ins
   for `codex`, `rex`, `ps` and `lsof`. No real agent is started
 - `tests/support/remote.rs`: two temporary homes and foreground bridges.
-  Tests need permission to bind a local Unix socket and open a pseudoterminal.
+  `tests/support/loopback.rs` adds a relay with a temporary CA and simulated
+  owner prompts. Tests need Unix sockets, loopback TCP and pseudoterminals.
+  Never enter real owner approvals or paste invitations into agent context.
 
 ## Decisions to keep
 
@@ -73,7 +78,7 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - Changes to waking, panes or the skill also need a live try with real agents:
   the tests cannot show that a model follows the text. Start them in a folder they
   already trust.
-- Linux differs enough to matter (musl, newer lints). CI covers it on every push.
+- Linux differs enough to matter (musl, newer lints). CI covers it on PRs, main pushes and tags.
 
 ## Releasing
 

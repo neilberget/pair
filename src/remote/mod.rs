@@ -1,4 +1,4 @@
-//! Same-owner experiment. No network client, relay, or invitation parser.
+//! Same-owner experiments on one computer. Only the owner selects a transport.
 mod bridge;
 mod protocol;
 mod state;
@@ -19,13 +19,19 @@ use std::{
 };
 
 const HELP: &str = "\
-Local experiment only. Use two trusted sessions and a private Unix socket.
+Local experiment only. Use two trusted sessions on one computer.
   pair remote prepare                  reserve this exact agent for ten minutes
   pair remote start ID --socket PATH   inspect the starter in an owner terminal
   pair remote join ID --socket PATH    inspect the joiner in an owner terminal
-Add --approve to each owner command to allow messages, including agent
-wake-ups, for up to 30 minutes. Use the same absolute socket path in a
-private directory (mode 700). Leave both commands running. Ctrl-C stops.
+  pair remote start ID --loopback DIR  create a private invitation over WSS
+  pair remote join ID --loopback DIR   paste it at the hidden terminal prompt
+For --loopback use the private directory created by pair-relay, verify
+the code in the join terminal, then approve in each owner terminal.
+Keep invitations and codes private. Never put them in commands or agent chat.
+For --socket use the same absolute path in a private directory (mode 700).
+Inspect each command, then repeat it with --approve. This path is plaintext.
+Both tests allow messages and agent wake-ups for up to 30 minutes.
+Leave both commands running. Ctrl-C stops.
 
 Use --pair ID on every say, listen, log, status and end. Use the ID from
 this side's prepare. At 40 messages the starter's owner can run
@@ -60,9 +66,18 @@ pub fn run(rest: Vec<String>) -> Result {
             let [_, id, flag, path, extra @ ..] = rest.as_slice() else {
                 return usage();
             };
-            if flag != "--socket" || !(extra.is_empty() || extra == ["--approve"]) {
-                return usage();
-            }
+            let encrypted = match flag.as_str() {
+                "--socket" if extra.is_empty() || extra == ["--approve"] => false,
+                "--loopback" if extra.is_empty() => {
+                    if !std::io::stdout().is_terminal() {
+                        return Err(
+                            "use an interactive owner terminal without output redirection".into(),
+                        );
+                    }
+                    true
+                }
+                _ => return usage(),
+            };
             let role = if which == "start" {
                 Role::Starter
             } else {
@@ -73,8 +88,13 @@ pub fn run(rest: Vec<String>) -> Result {
             if s.role.is_some() || s.ended.is_some() {
                 return Err("preparation used or expired".into());
             }
+            let transport = if encrypted {
+                "Encrypted loopback test"
+            } else {
+                "Local socket test"
+            };
             out!(
-                "Local socket test · {role:?} {id} · {} · session {:?}\nFolder {:?} · prepared {} seconds ago\nSocket {path:?}",
+                "{transport} · {role:?} {id} · {} · session {:?}\nFolder {:?} · prepared {} seconds ago\n{flag} {path:?}",
                 s.agent,
                 s.session,
                 s.folder,
@@ -86,11 +106,11 @@ pub fn run(rest: Vec<String>) -> Result {
             out!(
                 "This agent may exchange text and wake another fully trusted session without asking again. Both agents can use their tools. Up to 40 messages (80 with your extension), 30 minutes. Ctrl-C stops."
             );
-            if extra.is_empty() {
+            if !encrypted && extra.is_empty() {
                 out!("To authorize, repeat the command with --approve.");
                 return Ok(());
             }
-            bridge::run(&ch, role, path, &s)
+            bridge::run(&ch, role, path, encrypted, &s)
         }
         _ => usage(),
     }
@@ -127,7 +147,7 @@ fn prepare() -> Result {
     let ch = Channel::create(&me)?;
     let id = &ch.id;
     out!(
-        "Prepared {id} for {}. Local socket test only. Build {bin:?}.",
+        "Prepared {id} for {}. One-computer test only. Build {bin:?}.",
         me.agent.name
     );
     out!(
@@ -135,6 +155,9 @@ fn prepare() -> Result {
     );
     out!(
         "Give the owner {id}. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
+    );
+    out!(
+        "Only the owner handles invitations and verification codes. Keep them out of agent messages."
     );
     out!(
         "Use pair say --pair {id} 'TEXT' or pair say --pair {id} --file PATH (your temporary file, max 8 KiB). End with pair end --pair {id}."

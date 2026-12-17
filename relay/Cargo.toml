@@ -1,0 +1,17 @@
+[package]
+name = "pair-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+
+[dependencies]
+pair-wire.workspace = true
+rustls.workspace = true
+tungstenite.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+subtle = "2.6"
+
+[features]
+test-hooks = []
