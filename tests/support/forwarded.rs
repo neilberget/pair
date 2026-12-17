@@ -67,7 +67,8 @@ fn forwarded_check_join_outage_and_recovery() {
     let relay = a.read("relay/port").parse().unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
+    let address = listener.local_addr().unwrap();
+    let port = address.port().to_string();
     let trust = trust(&b, &server.dir);
     let dir = trust.to_str().unwrap();
     let mut check = Screen::command(&b, &["remote", "check", "--forwarded", dir, &port]);
@@ -86,7 +87,11 @@ fn forwarded_check_join_outage_and_recovery() {
     let mut left = Screen::open(&a, "start", &x, &server.dir);
     let mut right = Screen::command(&b, &["remote", "join", &y, "--forwarded", dir, &port]);
     let token = left.invitation();
-    right.until("Paste the invitation");
+    assert!(
+        right
+            .until("Paste the invitation")
+            .contains(&format!("--forwarded {dir:?} {port}"))
+    );
     let mut t = Trial {
         left,
         right,
@@ -97,10 +102,10 @@ fn forwarded_check_join_outage_and_recovery() {
         y,
         token,
     };
-    t.right.answer(&t.token);
+    t.right.answer(&format!(" {} ", t.token));
     let pipe = Pipe::accept(&listener, relay);
     t.right.until("Paste the verification");
-    t.right.answer(&t.left.code());
+    t.right.answer(&t.left.code().to_ascii_uppercase());
     assert!(t.left.until(APPROVE).contains("off this computer"));
     t.first_approval();
     assert!(t.right.read().contains("off this computer"));
@@ -109,7 +114,14 @@ fn forwarded_check_join_outage_and_recovery() {
     let (a, b, x, y) = (&t.a, &t.b, &t.x, &t.y);
     a.ok(CLAUDE, &["say", "--pair", x, MARKER]);
     wait(|| b.read("codex-calls").contains(MARKER));
+    // Stop the joiner just long enough to queue a send before the SSH
+    // process exits. Both the accepted connection and listener disappear.
+    faults::suspend(&t.right, b, y);
+    let pending = faults::submit(b, CODEX, y, "in flight");
+    wait(|| faults::snapshot(b, y)["chat"]["pending"].is_object());
+    drop(listener);
     drop(pipe);
+    faults::resume(&t.right);
     t.left.until("Disconnected.");
     t.right.until("Disconnected.");
     assert!(
@@ -117,9 +129,21 @@ fn forwarded_check_join_outage_and_recovery() {
             .err
             .contains("Nothing sent")
     );
+    t.right
+        .until(&format!("Cannot reconnect to wss://localhost:{port}"));
+    let listener = TcpListener::bind(address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // A tunnel aimed at a different relay cannot authenticate. Fixing
+    // its destination should still recover the original conversation.
+    let wrong = Server::new(b, |_| {});
+    let bad_pipe = Pipe::accept(&listener, b.read("relay/port").parse().unwrap());
+    t.right.until("TLS or WebSocket handshake failed");
+    drop((bad_pipe, wrong));
     let _restored = Pipe::accept(&listener, relay);
     t.left.until("Reconnected.");
     t.right.until("Reconnected.");
+    assert!(pending.wait_with_output().unwrap().status.success());
+    wait(|| b.read("codex-calls").contains("Ready to send again."));
     b.ok(CODEX, &["say", "--pair", y, "after outage"]);
     assert!(
         a.ok(CLAUDE, &["listen", "--once", "--timeout", "2", "--pair", x])
@@ -131,6 +155,13 @@ fn forwarded_check_join_outage_and_recovery() {
     let log = a.ok(CLAUDE, &["log", "--pair", x]);
     assert_eq!(log, b.ok(CODEX, &["log", "--pair", y]));
     assert!(!log.contains("offline") && log.contains("ended · finished"));
+    assert_eq!(log.matches("in flight").count(), 1);
+    assert_eq!(
+        b.read("codex-calls")
+            .matches("Ready to send again.")
+            .count(),
+        1
+    );
     assert_eq!(b.read("codex-calls").matches(MARKER).count(), 1);
     assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
 }

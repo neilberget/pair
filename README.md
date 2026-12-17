@@ -142,8 +142,9 @@ It creates a private directory with the port, a temporary CA certificate
 and a creation key. No system trust settings change. On one computer,
 skip ahead to **Prepare both agents**.
 
-**Two computers only.** Use an existing, trusted SSH connection from the
-joiner to the starter. The owner runs the tunnel. Pair never runs SSH.
+**Two computers only.** For the local forward below, the SSH server must be
+the starter. Run the relay, `remote start` and any `pair more` there. The
+joiner connects to that trusted host. Only the owner runs SSH.
 Keep both clocks within five seconds of each other.
 
 In a separate owner terminal on the joiner, replace `STARTER` with the
@@ -153,6 +154,7 @@ Use any free local port in place of `43120` throughout.
 
 ```sh
 ssh -NT -a -S none -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
   -L 127.0.0.1:43120:127.0.0.1:RELAY_PORT STARTER
 ```
 
@@ -202,11 +204,13 @@ For a one-computer test, join using the starter's directory directly
 target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
 ```
 
-1. Transfer the starter's one-use `pair1.` invitation privately. Paste it
+1. Widen the starter terminal to fit the 102-character `pair1.` invitation
+   on one line. Transfer it privately and paste it as one unbroken line
    at the joiner's hidden prompt. Keep it and the verification code out of
    commands, agent conversations, screenshots and terminal recordings.
 2. Copy all 32 verification digits directly from the starter to the
-   joiner's second prompt. Check **in the join terminal** that it reports
+   joiner's second prompt. Spaces and letter case in the code are ignored.
+   Check **in the join terminal** that it reports
    a match. Stop if either session or claim is unexpected.
 3. Inspect the agent, project, time and budget. Approve on the
    starter, then on the joiner. Both commands stay in the foreground.
@@ -227,7 +231,9 @@ After 30 seconds without a reply they pause sends and try to reconnect.
 To test an outage after connecting, interrupt just the SSH command and
 wait for `Disconnected.` on both bridges. Restart the same tunnel within
 five minutes and wait for `Reconnected.` on both sides. Keep the bridges
-and relay running throughout. A lost room requires a new pair.
+and relay running throughout. If the TLS handshake fails, check that
+the tunnel still points to the same running relay. A lost room requires
+a new pair.
 
 Plaintext Unix socket
 

@@ -30,12 +30,12 @@ impl Trial {
     }
 }
 
-fn snapshot(w: &World, id: &str) -> serde_json::Value {
+pub(super) fn snapshot(w: &World, id: &str) -> serde_json::Value {
     let path = w.state().join("remote").join(id).join("state.json");
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn submit(w: &World, who: &[(&str, &str)], id: &str, text: &str) -> Child {
+pub(super) fn submit(w: &World, who: &[(&str, &str)], id: &str, text: &str) -> Child {
     w.command(who, &["say", "--pair", id, text])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -173,7 +173,7 @@ fn interrupted_resume_does_not_poison_a_later_attempt() {
 
 // Stop only the child we spawned, and never leave it holding the snapshot
 // lock. The test can now stage two commands at exactly the same boundary.
-fn suspend(screen: &Screen, w: &World, id: &str) {
+pub(super) fn suspend(screen: &Screen, w: &World, id: &str) {
     let lock = File::open(w.state().join("remote").join(id).join("lock")).unwrap();
     lock.lock().unwrap();
     let pid = screen.owner.child.id() as libc::pid_t;
@@ -186,7 +186,7 @@ fn suspend(screen: &Screen, w: &World, id: &str) {
     assert!(libc::WIFSTOPPED(status));
 }
 
-fn resume(screen: &Screen) {
+pub(super) fn resume(screen: &Screen) {
     // SAFETY: only our stopped and unreaped child can have this PID.
     assert_eq!(
         unsafe { libc::kill(screen.owner.child.id() as libc::pid_t, libc::SIGCONT) },
