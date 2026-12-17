@@ -589,6 +589,38 @@ fn help() {
 }
 
 #[test]
+fn ambiguous_file_sends_do_not_fall_back_to_the_local_pair() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, CODEX);
+    fs::write(w.home.join("msg"), "private").unwrap();
+    fs::write(w.home.join("--pair"), "private").unwrap();
+    for args in [
+        &["say", "--file", "msg", "--pair"][..],
+        &["say", "--file", "--pair"],
+        &["say", "--file=msg", "--pair=abcdef"],
+        &["say", "--file", "msg", "extra", "--pair", "abcdef"],
+        &["say", "--pair", "abcdef", "--file", "msg", "--pair", &id],
+        &["say", "--file", "msg", "--pair=abcdef"],
+        &["say", "--pair=abcdef", "--file", "msg"],
+    ] {
+        assert_ne!(w.run(CLAUDE, args).code, 0, "{args:?}");
+    }
+    assert!(w.read("codex-calls").is_empty());
+    assert!(w.ok(CLAUDE, &["log"]).is_empty());
+}
+
+#[test]
+fn option_like_text_and_explicit_file_paths_still_work() {
+    let w = World::new();
+    w.pair(CLAUDE, CODEX);
+    w.ok(CLAUDE, &["say", "--pair=abc is wrong"]);
+    fs::write(w.home.join("--pair"), "file contents").unwrap();
+    w.ok(CLAUDE, &["say", "--file", "./--pair"]);
+    let log = w.ok(CLAUDE, &["log"]);
+    assert!(log.contains("--pair=abc is wrong") && log.contains("file contents"));
+}
+
+#[test]
 fn only_a_message_file_can_be_sent() {
     let w = World::new();
     w.pair(CLAUDE, CODEX);
@@ -660,6 +692,29 @@ impl World {
 
 const CLAUDE_SETTINGS: &str = ".claude/settings.json";
 const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+
+#[test]
+fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
+    let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+    assert_eq!(w.setup(&[]).code, 0);
+    for root in [".agents", ".claude"] {
+        let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
+        for snippet in ["command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+            assert!(skill.contains(snippet), "{root}: missing {snippet}");
+        }
+    }
+    let codex = w.read(".codex/rules/pair.rules");
+    assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
+    for verb in ["say", "listen", "log", "status", "end"] {
+        assert!(codex.contains(&format!("pattern=[\"pair\", \"{verb}\"]")));
+        assert!(w.read(AGY_SETTINGS).contains(&format!("command(pair {verb})")));
+        for file in [CLAUDE_SETTINGS, ".grok/config.toml"] {
+            assert!(w.read(file).contains(&format!("Bash(pair {verb} *)")));
+        }
+    }
+    let out = w.ok(GROK, &["remote", "prepare"]);
+    assert!(out.contains("GROK_SESSION_ID=grok-1 pair listen --pair r"));
+}
 
 #[test]
 fn setup_shows_then_adds_then_takes_back() {

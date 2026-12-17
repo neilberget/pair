@@ -190,8 +190,15 @@ struct Trial {
 
 impl Trial {
     fn new(hook: impl Fn(&mut Packet) + Send + Sync + 'static) -> Self {
+        Self::with_starter(CLAUDE, hook)
+    }
+
+    fn with_starter(
+        starter: &[(&str, &str)],
+        hook: impl Fn(&mut Packet) + Send + Sync + 'static,
+    ) -> Self {
         let (a, b) = (World::new(), World::new());
-        let (x, y) = (prepare(&a, CLAUDE), prepare(&b, CODEX));
+        let (x, y) = (prepare(&a, starter), prepare(&b, CODEX));
         let server = Server::new(&a, hook);
         let mut left = Screen::open(&a, "start", &x, &server.dir);
         let mut right = Screen::open(&b, "join", &y, &server.dir);
@@ -777,11 +784,25 @@ fn redirected_invitation_and_noninteractive_approval_are_refused() {
         absent(&out.stdout, b"pair1.");
         assert!(w.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
     }
-    fs::set_permissions(dir.join("create.key"), fs::Permissions::from_mode(0o644)).unwrap();
-    let mut starter = Screen::open(&w, "start", &id, &dir);
-    starter.exit(false);
-    assert!(starter.read().contains("private relay configuration"));
-    absent(&starter.output, b"pair1.");
+    let rejected = |verb, reason: &str| {
+        let mut screen = Screen::open(&w, verb, &id, &dir);
+        screen.exit(false);
+        let out = screen.read();
+        assert!(out.contains(reason));
+        assert!(!out.contains("Waiting for the other owner"));
+        absent(&screen.output, b"pair1.");
+        assert!(w.ok(CODEX, &["status", "--pair", &id]).contains("prepared"));
+    };
+    let key = dir.join("create.key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    rejected("start", "private relay configuration");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&key, "short").unwrap();
+    rejected("start", "invalid create.key");
+    fs::write(dir.join("port"), "0").unwrap();
+    for verb in ["start", "join"] {
+        rejected(verb, "relay configuration");
+    }
 }
 
 #[path = "faults.rs"]

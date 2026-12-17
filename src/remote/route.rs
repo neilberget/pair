@@ -5,7 +5,7 @@ use crate::{
     Result,
     store::{self, at},
 };
-use pair_wire::{Client, invalid};
+use pair_wire::{Client, Trust, invalid};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -17,11 +17,18 @@ use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Route {
+struct SavedRoute {
     dir: PathBuf,
-    pub forwarded: bool,
-    pub port: u16,
+    forwarded: bool,
+    port: u16,
     ca: Vec<u8>,
+}
+
+// Parse the CA once, before claiming a session. Reconnects reuse the same
+// trust anchor. Only the public route data above is ever written to disk.
+pub(super) struct Route {
+    saved: SavedRoute,
+    trust: Trust,
 }
 
 fn private(meta: &fs::Metadata) -> bool {
@@ -50,6 +57,8 @@ fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 impl Route {
     pub fn load(dir: &Path, forwarded: Option<u16>) -> io::Result<Self> {
+        // A trailing slash would otherwise dereference a directory symlink.
+        let dir = dir.components().as_path();
         let meta = fs::symlink_metadata(dir)?;
         if !dir.is_absolute() || !meta.is_dir() || !private(&meta) {
             return Err(io::Error::other(
@@ -76,44 +85,61 @@ impl Route {
                 port
             }
         };
+        let ca = read(&dir.join("ca.der"), 8192)?;
+        let trust = Trust::from_der(ca.clone()).map_err(|_| io::Error::other("invalid ca.der"))?;
         Ok(Self {
-            ca: read(&dir.join("ca.der"), 8192)?,
-            forwarded: forwarded.is_some(),
-            dir,
-            port,
+            saved: SavedRoute {
+                ca,
+                forwarded: forwarded.is_some(),
+                dir,
+                port,
+            },
+            trust,
         })
     }
 
+    pub fn port(&self) -> u16 {
+        self.saved.port
+    }
+
+    pub fn forwarded(&self) -> bool {
+        self.saved.forwarded
+    }
+
     pub fn describe(&self) {
-        let flag = if self.forwarded {
+        let flag = if self.forwarded() {
             "--forwarded"
         } else {
             "--loopback"
         };
-        out!("{flag} {:?} · wss://localhost:{}", self.dir, self.port);
+        out!(
+            "{flag} {:?} · wss://localhost:{}",
+            self.saved.dir,
+            self.port()
+        );
     }
 
     // Never part of a serialized Route. Only the local relay side has this file.
     pub fn credential(&self) -> Result<Zeroizing<pair_wire::Key>> {
-        if self.forwarded {
+        if self.forwarded() {
             return Err("a forwarded route can only join".into());
         }
-        let path = self.dir.join("create.key");
+        let path = self.saved.dir.join("create.key");
         let bytes = Zeroizing::new(at(&path, read(&path, 8192))?);
         bytes
             .as_slice()
             .try_into()
             .map(Zeroizing::new)
-            .map_err(|_| "invalid relay creation key".into())
+            .map_err(|_| "invalid create.key".into())
     }
 
     pub fn connect(&self) -> io::Result<Client> {
-        pair_wire::connect(self.port, self.ca.clone())
+        self.trust.connect(self.port())
     }
 
     // Disconnect after the WebSocket upgrade without sending a routing packet.
     pub fn check(&self) -> Result {
-        let port = self.port;
+        let port = self.port();
         let mut ws = self.connect().map_err(|e| {
             format!("cannot verify wss://localhost:{port}: {e}. Check the tunnel and this relay's ca.der")
         })?;
@@ -127,11 +153,11 @@ impl Route {
         if path.symlink_metadata().is_ok() {
             return Err(exists(name));
         }
-        if !self.forwarded {
+        if !self.forwarded() {
             self.credential()?;
         }
         self.check()?;
-        let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let data = serde_json::to_vec(&self.saved).map_err(|e| e.to_string())?;
         let _lock = store::registry_lock()?;
         let mut f = OpenOptions::new()
             .create_new(true)
@@ -146,7 +172,7 @@ impl Route {
             let _ = fs::remove_file(&path);
             return Err(format!("cannot save route {name}: {e}"));
         }
-        let verb = if self.forwarded { "join" } else { "start" };
+        let verb = if self.forwarded() { "join" } else { "start" };
         out!(
             "Saved route {name}. After the agent prepares, run pair remote {verb} --via {name} with this build."
         );
@@ -155,7 +181,7 @@ impl Route {
 
     pub fn saved(name: &str) -> Result<Self> {
         let path = location(name, false)?;
-        let saved: Self = {
+        let saved: SavedRoute = {
             let _lock = store::registry_lock()?;
             // Allow for JSON encoding of the bounded DER and the directory.
             let data = read(&path, 65536).map_err(|e| missing(name, e))?;
@@ -163,13 +189,13 @@ impl Route {
         };
         let current = Self::load(&saved.dir, saved.forwarded.then_some(saved.port))
             .map_err(|e| format!("check the directory for route {name} {:?}: {e}", saved.dir))?;
-        if current != saved {
+        if current.saved != saved {
             return Err(format!(
                 "route {name} changed. Check the relay, port and ca.der. To replace it, run pair remote forget {name} and save again"
             ));
         }
         out!("Using saved route {name}.");
-        Ok(saved)
+        Ok(current)
     }
 }
 

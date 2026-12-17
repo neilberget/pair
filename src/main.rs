@@ -63,7 +63,8 @@ is typed into a terminal, so a message can never answer a permission prompt.
 
   --pair ID    use this pair (also reads the log of one that has ended)
   --as NAME    for an agent pair does not recognise: who you are, on every command
-               With start and say, options go before the text.
+               With start and say, options go before the text. For a file,
+               --pair ID can go before or after --file PATH.
 ";
 
 const RULES: &str = "\
@@ -96,19 +97,14 @@ struct Args {
 impl Args {
     fn new(rest: Vec<String>, text: bool) -> Result<Args> {
         let mut a = Args { rest, text, pair: None, named_as: None };
-        // Either order, also before a text.
-        loop {
-            let before = a.rest.len();
-            if let Some(id) = a.value("--pair")? {
-                a.pair = Some(id);
-            }
-            if let Some(name) = a.value("--as")? {
-                a.named_as = Some(name);
-            }
-            if a.rest.len() == before {
-                return Ok(a);
+        a.pair = a.value("--pair")?;
+        a.named_as = a.value("--as")?;
+        for name in ["--pair", "--as"] {
+            if a.position(name).is_some() {
+                return Err(format!("use {name} only once"));
             }
         }
+        Ok(a)
     }
 
     fn position(&self, name: &str) -> Option<usize> {
@@ -120,7 +116,10 @@ impl Args {
             if a == name {
                 return Some(i);
             }
-            i += if ["--with", "--where", "--beside"].contains(&a.as_str()) { 2 } else { 1 };
+            i += match a.as_str() {
+                "--pair" | "--as" | "--file" | "--with" | "--where" | "--beside" => 2,
+                _ => 1,
+            };
         }
         None
     }
@@ -406,8 +405,14 @@ fn say(args: Args) -> Result {
     let (p, m, _, me) = mine(&args)?;
     current(&m)?;
     let text = match args.first() {
+        Some(s) if (s.starts_with("--pair=") || s.starts_with("--file="))
+            && (args.rest.len() > 1 || !s.contains(char::is_whitespace)) => {
+            return Err("use --pair ID and --file PATH".into());
+        }
         Some("--file") => {
-            let path = args.rest.get(1).ok_or("which file? pair say --file PATH")?;
+            let [_, path] = args.rest.as_slice() else {
+                return Err("usage: pair say [--pair ID] --file PATH".into());
+            };
             message_file(path, false)?
         }
         Some("-") if args.rest.len() == 1 => {
@@ -477,6 +482,9 @@ fn say(args: Args) -> Result {
 /// Agents are allowed to run `pair say` without asking, so it should not be a way to
 /// pass on any file. This catches mistakes; it is no wall against a hostile agent. A partner shares the folder: for a file there, naming it will do.
 fn message_file(path: &str, remote: bool) -> Result<String> {
+    if path.starts_with("--") {
+        return Err("--file needs a path. Prefix a filename starting with -- with ./".into());
+    }
     const LIMIT: u64 = 256 * 1024;
     let bad = |e: std::io::Error| format!("could not read {path}: {e}");
     let real = fs::canonicalize(path).map_err(bad)?;
@@ -753,6 +761,11 @@ mod tests {
         let a = Args::new(words("--as kimi --pair ab12 use --pair and --as here"), true).unwrap();
         assert_eq!((a.named_as.as_deref(), a.pair.as_deref()), (Some("kimi"), Some("ab12")));
         assert_eq!(a.rest.join(" "), "use --pair and --as here");
+        for input in ["--file msg --as kimi --pair ab12", "--pair ab12 --as kimi --file msg"] {
+            let a = Args::new(words(input), true).unwrap();
+            assert_eq!((a.named_as.as_deref(), a.pair.as_deref()), (Some("kimi"), Some("ab12")));
+            assert_eq!(a.rest, ["--file", "msg"]);
+        }
         let a = Args::new(words("2 --pair ab12"), false).unwrap();
         assert_eq!((a.pair.as_deref(), a.first()), (Some("ab12"), Some("2")));
     }

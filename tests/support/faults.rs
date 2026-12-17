@@ -30,12 +30,12 @@ impl Trial {
     }
 }
 
-fn snapshot(w: &World, id: &str) -> serde_json::Value {
+pub(super) fn snapshot(w: &World, id: &str) -> serde_json::Value {
     let path = w.state().join("remote").join(id).join("state.json");
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn submit(w: &World, who: &[(&str, &str)], id: &str, text: &str) -> Child {
+pub(super) fn submit(w: &World, who: &[(&str, &str)], id: &str, text: &str) -> Child {
     w.command(who, &["say", "--pair", id, text])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -173,7 +173,7 @@ fn interrupted_resume_does_not_poison_a_later_attempt() {
 
 // Stop only the child we spawned, and never leave it holding the snapshot
 // lock. The test can now stage two commands at exactly the same boundary.
-fn suspend(screen: &Screen, w: &World, id: &str) {
+pub(super) fn suspend(screen: &Screen, w: &World, id: &str) {
     let lock = File::open(w.state().join("remote").join(id).join("lock")).unwrap();
     lock.lock().unwrap();
     let pid = screen.owner.child.id() as libc::pid_t;
@@ -186,7 +186,7 @@ fn suspend(screen: &Screen, w: &World, id: &str) {
     assert!(libc::WIFSTOPPED(status));
 }
 
-fn resume(screen: &Screen) {
+pub(super) fn resume(screen: &Screen) {
     // SAFETY: only our stopped and unreaped child can have this PID.
     assert_eq!(
         unsafe { libc::kill(screen.owner.child.id() as libc::pid_t, libc::SIGCONT) },
@@ -366,6 +366,135 @@ fn crash_before_storage_and_offline_end_leave_delivery_unknown() {
     assert!(log.contains("ended · finish timed out"));
     assert!(log.contains("request 1 · delivery unknown"));
     t.a.ok(CLAUDE, &["start"]);
+}
+
+#[test]
+fn a_slow_encrypted_queue_can_confirm_after_two_seconds() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#"sleep 2.4
+printf '%s\n' "$@" >> "$HOME/codex-calls""#,
+    );
+    t.a.ok(CLAUDE, &["say", "--pair", &t.x, MARKER]);
+    wait(|| {
+        t.a.ok(CLAUDE, &["status", "--pair", &t.x])
+            .contains("handed to agent queue")
+    });
+    t.b.ok(CODEX, &["end", "--pair", &t.y]);
+    t.finished();
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+    assert!(!t.right.read().contains("Disconnected."));
+}
+
+#[test]
+fn timed_out_push_is_unconfirmed_and_never_repeated() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+exec sleep 30"#,
+    );
+    let send = submit(&t.a, CLAUDE, &t.x, MARKER);
+    t.right.until("Local queue timed out. Handoff unconfirmed");
+    assert!(send.wait_with_output().unwrap().status.success());
+    let notice = t.a.ok(
+        CLAUDE,
+        &["listen", "--once", "--timeout", "3", "--pair", &t.x],
+    );
+    assert!(notice.contains("Request 1 stored but peer wake unconfirmed. Do not resubmit."));
+    t.b.ok(CODEX, &["end", "--pair", &t.y]);
+    t.finished();
+    for (w, who, id) in [(&t.a, CLAUDE, &t.x), (&t.b, CODEX, &t.y)] {
+        let log = w.ok(who, &["log", "--pair", id]);
+        assert!(log.contains("peer-stored · handoff unconfirmed"), "{log}");
+        assert_eq!(log.matches(MARKER).count(), 1);
+    }
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+}
+
+#[test]
+fn finishing_drains_the_last_message_even_if_both_queues_hang() {
+    let mut t = Trial::with_starter(CODEX, |_| {});
+    // The starter's warning queue may also stall. Snapshot when the
+    // warning arrives so the ordering assertion doesn't depend on timing.
+    t.a.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+case "$*" in
+    *"wake unconfirmed"*)
+        cp "$HOME"/.local/state/pair/remote/*/state.json "$HOME/at-warning"
+        exec sleep 30 ;;
+esac"#,
+    );
+    t.verify();
+    t.first_approval();
+    t.connect();
+    wait(|| t.a.read("codex-calls").contains("Connected."));
+    t.b.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+case "$*" in
+    *first*) while [ ! -f "$HOME/release" ]; do sleep 0.02; done ;;
+    *"ended · finished"*) exit 0 ;;
+    *) exec sleep 30 ;;
+esac"#,
+    );
+    // Hold the first wake until a busy send earns the joiner a readiness notice.
+    let first = submit(&t.a, CODEX, &t.x, "first");
+    wait(|| t.b.read("codex-calls").contains("first"));
+    let mine = submit(&t.b, CODEX, &t.y, "mine");
+    wait(|| snapshot(&t.b, &t.y)["chat"]["pending"].is_object());
+    assert_ne!(t.b.run(CODEX, &["say", "--pair", &t.y, "refused"]).code, 0);
+    fs::write(t.b.home.join("release"), "").unwrap();
+    for send in [first, mine] {
+        assert!(send.wait_with_output().unwrap().status.success());
+    }
+    wait(|| t.b.read("codex-calls").contains("Ready to send again."));
+
+    // Neither the notice nor the last message's wake returns. Two full
+    // five-second waits would exhaust the starter's entire finish window.
+    let last = submit(&t.a, CODEX, &t.x, MARKER);
+    wait(|| snapshot(&t.a, &t.x)["chat"]["pending"].is_object());
+    t.a.ok(CODEX, &["end", "--pair", &t.x]);
+    assert!(last.wait_with_output().unwrap().status.success());
+    t.right.exit(true);
+    t.left.exit(true);
+    let at_warning: serde_json::Value = serde_json::from_str(&t.a.read("at-warning")).unwrap();
+    assert_eq!(at_warning["ended"], "finished");
+    for (w, id) in [(&t.a, &t.x), (&t.b, &t.y)] {
+        let log = w.ok(CODEX, &["log", "--pair", id]);
+        assert!(log.contains("ended · finished"), "{log}");
+        assert_eq!(log.matches(MARKER).count(), 1);
+        assert!(log.contains("peer-stored · handoff unconfirmed"), "{log}");
+    }
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+    assert_eq!(t.a.read("codex-calls").matches("wake unconfirmed").count(), 1);
+}
+
+#[test]
+fn interrupt_preempts_a_running_push() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#": > "$HOME/entered"
+exec sleep 30"#,
+    );
+    let send = submit(&t.a, CLAUDE, &t.x, MARKER);
+    wait(|| t.b.home.join("entered").exists());
+    let start = Instant::now();
+    // SAFETY: signal only this test's unreaped foreground bridge.
+    assert_eq!(
+        unsafe { libc::kill(t.right.owner.child.id() as i32, libc::SIGINT) },
+        0
+    );
+    t.right.exit(true);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    t.left.exit(true);
+    let _ = send.wait_with_output().unwrap();
+    let log = t.b.ok(CODEX, &["log", "--pair", &t.y]);
+    assert!(log.contains("handoff unconfirmed") && log.contains("owner stopped"));
+    assert!(!t.b.home.join("codex-calls").exists());
 }
 
 #[test]

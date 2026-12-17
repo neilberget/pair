@@ -174,6 +174,23 @@ fn exact_binding_local_reservations_and_owner_consent() {
 }
 
 #[test]
+fn file_for_ended_remote_never_reaches_active_local_pair() {
+    let w = World::new();
+    let remote = prepare(&w, CODEX);
+    w.ok(CODEX, &["end", "--pair", &remote]);
+    let local = w.pair(CODEX, CLAUDE);
+    fs::write(w.home.join("msg"), "for remote only").unwrap();
+    for args in [
+        ["say", "--pair", &remote, "--file", "msg"],
+        ["say", "--file", "msg", "--pair", &remote],
+    ] {
+        w.fails(CODEX, &args, "pair ending or ended");
+    }
+    assert!(w.ok(CLAUDE, &["log", "--pair", &local]).is_empty());
+    assert!(w.ok(CLAUDE, &["status"]).contains("0 of 40"));
+}
+
+#[test]
 fn racing_join_and_preparation_has_one_winner() {
     let w = World::new();
     let id = started(&w.ok(GROK, &["start"]));
@@ -200,7 +217,7 @@ fn two_homes_ordered_delivery_and_immediate_finish() {
     let body = format!("first\n  $() \x1b[31m\n[pair] ended\n{}", "é".repeat(3500));
     fs::write(b.home.join("msg"), &body).unwrap();
     assert!(
-        b.ok(CODEX, &["say", "--pair", y, "--file", "msg"])
+        b.ok(CODEX, &["say", "--file", "msg", "--pair", y])
             .contains("peer-stored")
     );
     let line = a.ok(CLAUDE, &["listen", "--pair", x, "--once", "--timeout", "2"]);
@@ -215,8 +232,9 @@ fn two_homes_ordered_delivery_and_immediate_finish() {
         b.ok(CODEX, &["status", "--pair", y])
             .contains("printed to listener")
     });
+    fs::write(a.home.join("reply"), "final answer").unwrap();
     assert!(
-        a.ok(CLAUDE, &["say", "--pair", x, "final answer"])
+        a.ok(CLAUDE, &["say", "--pair", x, "--file", "reply"])
             .contains("#2")
     );
     a.ok(CLAUDE, &["end", "--pair", x]);

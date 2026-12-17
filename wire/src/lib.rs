@@ -170,27 +170,43 @@ impl Write for Socket {
 pub type Client = WebSocket<StreamOwned<ClientConnection, Socket>>;
 
 pub fn connect(port: u16, ca: Vec<u8>) -> io::Result<Client> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.into()).map_err(|_| invalid())?;
-    let config_tls = ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|_| invalid())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let tls = ClientConnection::new(config_tls.into(), "localhost".try_into().unwrap())
-        .map_err(|_| invalid())?;
-    // No URL from the invitation, DNS, redirects, proxy or system roots.
-    let tcp =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(3))?;
-    let tcp = Socket::new(tcp)?;
-    let (mut ws, _) = tungstenite::client::client_with_config(
-        format!("wss://localhost:{port}/"),
-        StreamOwned::new(tls, tcp),
-        Some(config()),
-    )
-    .map_err(|_| io::Error::other("loopback TLS or WebSocket handshake failed"))?;
-    ws.get_mut().sock.polling(Duration::from_millis(50))?;
-    Ok(ws)
+    Trust::from_der(ca)?.connect(port)
+}
+
+/// Parse the local trust anchor before committing a session. Reconnects
+/// use the same root, even if the file changes while the bridge is running.
+pub struct Trust(std::sync::Arc<ClientConfig>);
+
+impl Trust {
+    pub fn from_der(ca: Vec<u8>) -> io::Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.into()).map_err(|_| invalid())?;
+        let config_tls = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| invalid())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self(config_tls.into()))
+    }
+
+    pub fn connect(&self, port: u16) -> io::Result<Client> {
+        let tls = ClientConnection::new(self.0.clone(), "localhost".try_into().unwrap())
+            .map_err(|_| invalid())?;
+        // No URL from the invitation, DNS, redirects, proxy or system roots.
+        let tcp = TcpStream::connect_timeout(
+            &(Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_secs(3),
+        )?;
+        let tcp = Socket::new(tcp)?;
+        let (mut ws, _) = tungstenite::client::client_with_config(
+            format!("wss://localhost:{port}/"),
+            StreamOwned::new(tls, tcp),
+            Some(config()),
+        )
+        .map_err(|_| io::Error::other("loopback TLS or WebSocket handshake failed"))?;
+        ws.get_mut().sock.polling(Duration::from_millis(50))?;
+        Ok(ws)
+    }
 }
 
 pub fn send<S: Read + Write>(ws: &mut WebSocket<S>, packet: Packet) -> io::Result<()> {

@@ -134,40 +134,64 @@ home as the local agent.
 **On the starter's computer**
 
 ```sh
-target/debug/pair remote start --via lab
+pair remote start --via lab
 ```
 
 **On the joiner's computer**
 
 ```sh
-target/debug/pair remote join --via lab
+pair remote join --via lab
 ```
 
 1. Check the agent, session, handle and folder shown in each terminal. If
    several sessions are waiting, choose by number or press Enter to cancel.
    You can also put the handle after `start` or `join` to select it directly.
-2. Paste the starter's one-use `pair1.` invitation at the joiner's hidden
-   prompt, then all 32 verification digits at the next one. Look for
-   `Verification matched` **in the join terminal**.
+2. Widen the starter terminal to fit the 102-character `pair1.` invitation
+   on one line. Paste it unbroken at the joiner's hidden prompt. Copy all
+   32 hexadecimal verification digits to the next prompt. Spaces and case
+   in the code are ignored. Look for `Verification matched` **in the join
+   terminal**.
 3. Check both sessions and the terms. Approve on the starter, then on
    the joiner. Leave both commands running. The ready notice tells the
    starter's agent to send the task. Ctrl-C stops the pair.
 
 Stop if either session is unexpected. Move the invitation and the digits
 only between your own two terminals. Keep them out of commands, agent chats,
-screenshots and recordings. If setup fails after the invitation appears,
-have both agents prepare again and start over.
+screenshots and recordings.
+
+If a local configuration check fails before `Waiting for the other owner`,
+fix the files and retry while `pair status --pair ID` still says `prepared`.
+The original ten-minute deadline applies. Once a bridge starts waiting,
+a failed setup consumes its handle. Start again with fresh preparations
+and a new invitation.
 
 ### Set up once per running relay
 
-**Build** the same revision on each computer. Give each agent the path
-printed below to use for every `pair` command. An older `pair` cannot see a
-session reservation.
+**Use the same revision on both computers.** The owner runs these steps
+in each checkout. The developer installer builds both programs, replaces
+`~/bin/pair` and links missing skills to this checkout. Keep it in place.
+Make sure `~/bin` comes first for `pair` in the owner and agent shells.
 
 ```sh
-cargo build --locked --workspace
-echo "$PWD/target/debug/pair"
+git rev-parse HEAD
+scripts/dev-install.sh
+command -v pair
+pair remote --help
+pair setup --dry-run
 ```
+
+Check that the revisions match, the path is the installed program and
+the help includes both `--via` and `--forwarded`. Review the plan, then run
+`pair setup` if you approve. Check any skill marked `LEFT ALONE`. A link should point
+to this checkout, and the loaded skill should include the forwarded test
+and code handoff instructions. Start fresh agent sessions after setup.
+
+All hints and permission rules use the command name `pair`. An absolute
+build path can miss those rules, and a different `pair` on `PATH` can
+miss the reservation. Check the path and help again inside each agent.
+During the trial verify that `pair say --pair ID --file PATH` and the
+printed listener command work with the expected permissions, including
+Grok's `GROK_SESSION_ID` prefix. Keep `remote` and `more` outside the rules.
 
 **Start the relay** in an owner terminal on the starter's computer and leave
 it running. It prints its port and listens only on `127.0.0.1`.
@@ -175,26 +199,31 @@ it running. It prints its port and listens only on `127.0.0.1`.
 ```sh
 dir=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
 echo "$dir/relay"
-target/debug/pair-relay "$dir/relay"
+target/release/pair-relay "$dir/relay"
 ```
 
 **Save the route there**, in a second owner terminal, using the directory
 just printed.
 
 ```sh
-target/debug/pair remote save lab --loopback /tmp/pair.XXXXXX/relay
+pair remote save lab --loopback /tmp/pair.XXXXXX/relay
 ```
 
 For a one-computer test, you can now [pair](#pair-again) using `lab` on both sides.
 
-**For two computers**, use an existing, trusted SSH connection from the joiner
-to the starter, and keep both clocks within five seconds of each other. You
-run the tunnel. Pair never runs SSH. In an owner terminal on the joiner, leave this
-[local forward](https://man.openbsd.org/ssh#L) running. `STARTER` is the known
-SSH host, `RELAY_PORT` the port the relay printed, and `43120` any free local port.
+**Two computers only.** For the local forward below, the SSH server must be
+the starter. Run the relay, `remote start` and any `pair more` there. The
+joiner connects to that trusted host. Only the owner runs SSH.
+Keep both clocks within five seconds of each other.
+
+In a separate owner terminal on the joiner, replace `STARTER` with the
+known SSH host and `RELAY_PORT` with the port the relay printed.
+Leave this [local forward](https://man.openbsd.org/ssh#L) running.
+Use any free local port in place of `43120` throughout.
 
 ```sh
 ssh -NT -a -S none -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
   -L 127.0.0.1:43120:127.0.0.1:RELAY_PORT STARTER
 ```
 
@@ -205,13 +234,13 @@ certificate (mode 600).
 ```sh
 trust=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
 scp -p -o StrictHostKeyChecking=yes STARTER:/tmp/pair.XXXXXX/relay/ca.der "$trust/ca.der" &&
-  target/debug/pair remote save lab --forwarded "$trust" 43120
+  pair remote save lab --forwarded "$trust" 43120
 ```
 
 Never transfer the relay directory or `create.key`. If the key was copied, stop
 the relay and start over with a fresh directory.
 
-`save` verifies the relay's certificate and opens a WebSocket without
+`save` verifies the relay's TLS certificate for `localhost` and opens a WebSocket without
 joining a room or changing system trust. Use a name of up to 48 lowercase
 letters, digits and hyphens, beginning with a letter. The private file in
 `~/.local/state/pair/routes/` records the route type, local directory, port
@@ -221,13 +250,13 @@ Now [pair the agents](#pair-again).
 
 ### When a route stops working
 
-Test it with `target/debug/pair remote check --via lab`. `start` and `join` make
+Test it with `pair remote check --via lab`. `start` and `join` make
 the same check before they use up a prepared session.
 
 - If the tunnel stopped, run the same `ssh` command again. Retry the same
-  bridge command within the original ten minutes if its route check failed.
+  bridge command within the original ten minutes if still prepared.
 - If the relay stopped or changed, start a fresh relay. Run
-  `target/debug/pair remote forget lab` on each computer and repeat the setup
+  `pair remote forget lab` on each computer and repeat the setup
   with a new forward and a new copy of `ca.der` on the joiner.
 
 Don't work around a changed certificate. `forget` removes only the saved name.
@@ -236,10 +265,19 @@ their directories.
 
 ### While connected
 
-Each agent uses its own handle with `pair say --pair ID 'TEXT'` and
-`pair status --pair ID`. Each message can carry up to 8 KiB. At 40 messages
-the starter's owner can run `target/debug/pair more --pair ID` once for 80 total.
+Wait for the starter's ready notice. Each agent
+uses its own handle with `pair say --pair ID 'TEXT'` and
+`pair status --pair ID`. For a temporary file use `pair say --pair ID --file PATH`.
+The two options work in either order. Each message can carry up to 8 KiB. At 40 messages
+the starter's owner can run `pair more --pair ID` once for 80 total.
 Wait for confirmation on both sides before sending message 41.
+
+Check `pair status --pair ID` for delivery. An encrypted bridge waits up to
+five seconds for a queue command, shortened to two seconds while finishing.
+A timeout or interruption leaves the handoff unconfirmed. The message
+may already have reached the agent. Read the numbered
+entry with `pair log N --pair ID`. The bridge never retries the wake,
+and the sender should not resubmit the message.
 
 Each pair lasts up to 30 minutes. The relay sees room IDs, roles, timing
 and sizes. Noise encrypts messages between the bridges. This is a
@@ -250,17 +288,21 @@ After 30 seconds without a reply they pause sends and try to reconnect.
 To test an outage, interrupt just the SSH command and wait for
 `Disconnected.` on both bridges. Restart the same tunnel within five
 minutes and wait for `Reconnected.` on both sides. Keep the bridges
-and relay running throughout. A lost room requires a new pair.
+and relay running throughout. If the TLS handshake fails, check that
+the tunnel still points to the same running relay. A lost room requires
+a new pair.
 
 `pair end --pair ID` freezes sends and gives pending messages ten seconds
-to finish. Ctrl-C stops the local bridge immediately. A disconnected peer
-can take up to five minutes to give up. A stopped bridge cannot resume.
+to finish. For agents with push notifications, the bridge includes late
+handoff warnings in the end notice after the final receipts. Ctrl-C stops
+the local bridge immediately. A disconnected peer can take up to five
+minutes to give up. A stopped bridge cannot resume.
 Both homes retain plaintext logs under `~/.local/state/pair/remote/ID/`.
 
 ### Without a saved route
 
 `--loopback DIR` or `--forwarded DIR PORT` works in place of `--via lab`. For the
-second, run `target/debug/pair remote check --forwarded DIR PORT` before the agents
+second, run `pair remote check --forwarded DIR PORT` before the agents
 prepare.
 
 A **plaintext Unix socket** test stays on one computer. Make a private directory
@@ -268,8 +310,8 @@ with `mktemp -d /tmp/pair.XXXXXX`. Each agent still prepares first. Use the
 same absolute socket path and give each side its own handle.
 
 ```sh
-target/debug/pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
-target/debug/pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
+pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
+pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
 ```
 
 Inspect each command, then repeat it with `--approve`. Leave both running.

@@ -24,6 +24,8 @@ use std::{
 
 const HELP: &str = "\
 Developer preview. Use two trusted sessions on computers you control.
+Use the same revision of pair on PATH in owner and agent shells. See the
+README for developer installation, skill and permission checks.
   pair remote prepare                      reserve this exact agent for ten minutes
 
 Save a route once per running relay in private owner terminals.
@@ -50,7 +52,9 @@ Use --loopback with the private directory created by pair-relay.
 For two computers, start on the relay computer. On the joiner, forward
 127.0.0.1:PORT to the relay over SSH and use --forwarded with a private
 directory containing only ca.der. Never copy create.key. See the README.
-Verify the code in the join terminal, then approve in each owner terminal.
+After a configuration error retry only if pair status --pair ID says prepared.
+Copy the invitation as one unwrapped line. Verify the code in the join terminal,
+then approve in each owner terminal.
 Keep invitations and codes private. Never put them in commands or agent chat.
 For --socket stay on one computer. Use one absolute path in a private directory.
 Inspect each command, then repeat it with --approve. This path is plaintext.
@@ -58,7 +62,8 @@ Tests allow messages and agent wake-ups for up to 30 minutes.
 Leave both commands running. Ctrl-C stops.
 
 Use --pair ID on every say, listen, log, status and end. Use the ID from
-this side's prepare. At 40 messages the starter's owner can run
+this side's prepare. A queue timeout leaves the handoff unconfirmed.
+Read the log and do not resubmit. At 40 messages the starter's owner can run
 pair more --pair ID once to allow 80 total. This does not extend the timer.";
 
 fn owner() -> Result {
@@ -168,7 +173,7 @@ fn connect(role: Role, args: &[String]) -> Result {
         [flag, name] if flag == "--via" => (Route::saved(name)?, true),
         _ => (direct(flags)?, false),
     };
-    if route.forwarded && role == Role::Starter {
+    if route.forwarded() && role == Role::Starter {
         return Err("a forwarded route can only join. Start on the relay computer".into());
     }
     let p = inspect(role, id)?;
@@ -228,7 +233,7 @@ fn prepare() -> Result {
         me.agent.name
     );
     out!(
-        "Use the same command and home throughout, replacing 'pair' below if you used a different path."
+        "Check that pair on PATH is this build before using the commands below. Keep the same build and home throughout."
     );
     out!(
         "Give the owner {id}. They can omit it for an encrypted pair. Only the owner runs remote start or remote join. Preparation expires in ten minutes."
@@ -300,7 +305,7 @@ pub fn command(verb: &str, args: Args) -> Result {
                 );
             }
             if s.wake_error {
-                out!("A local queue handoff failed. Read the log.");
+                out!("A local queue handoff failed or is unconfirmed. Read the log.");
             }
             for (i, e) in s.chat.log.iter().enumerate() {
                 out!("{}", heading(&s, i, e));

@@ -32,6 +32,7 @@ fn invite(room: &Room, secret: &Key) -> Zeroizing<String> {
 fn parse_invite(token: &str) -> io::Result<(Room, Zeroizing<Key>)> {
     let bad = || io::Error::other("invalid invitation");
     let hex = token
+        .trim_matches(' ')
         .strip_prefix("pair1.")
         .filter(|s| s.len() == 96 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(bad)?;
@@ -135,10 +136,15 @@ impl Link<'_> {
         }
     }
 
-    fn resume(&mut self) -> io::Result<()> {
+    fn resume(&mut self, warned: &mut Option<ErrorKind>) -> io::Result<()> {
         if !self.paused {
             self.socket = None;
-            let mut ws = self.config.connect()?;
+            let mut ws = self.config.connect().inspect_err(|e| {
+                if *warned != Some(e.kind()) {
+                    *warned = Some(e.kind());
+                    out!("Cannot reconnect to wss://localhost:{}: {e}. Check the relay, tunnel and ca.der. Retrying.", self.config.port());
+                }
+            })?;
             pair_wire::send(&mut ws, Packet::Resume(self.room, *self.ticket))?;
             self.socket = Some(ws);
             match self.next(SHORT)? {
@@ -187,8 +193,8 @@ enum Control {
     Activate,
 }
 
-fn clock(peer: u64) -> io::Result<()> {
-    if now().abs_diff(peer) > 5 {
+fn clock(local: u64, peer: u64) -> io::Result<()> {
+    if local.abs_diff(peer) > 5 {
         return Err(io::Error::other("clocks differ by more than five seconds"));
     }
     Ok(())
@@ -213,7 +219,7 @@ impl Secure<'_, '_> {
             "Trusted pair · {:?} · {} · wss://localhost:{}\nEnds {:02}:{:02}:{:02} UTC (within 30 minutes). 40 messages total, up to 80 with starter owner approval.\nBoth agents keep their current tools. They can send text off this computer without asking again and wake one another. Both homes keep plaintext logs.",
             self.link.role,
             self.link.ch.id,
-            self.link.config.port,
+            self.link.config.port(),
             t / 3600,
             t / 60 % 60,
             t % 60
@@ -253,7 +259,7 @@ impl Secure<'_, '_> {
                 let Control::Accepted(copy, at) = self.read(SETUP)? else {
                     return Err(invalid());
                 };
-                clock(at)?;
+                clock(now(), at)?;
                 if copy != terms {
                     return Err(invalid());
                 }
@@ -262,7 +268,7 @@ impl Secure<'_, '_> {
                 let Control::KeyAck(at) = self.read(SHORT)? else {
                     return Err(invalid());
                 };
-                clock(at)?;
+                clock(now(), at)?;
                 self.write(&Control::Activate)?;
                 (terms, key)
             }
@@ -271,7 +277,10 @@ impl Secure<'_, '_> {
                     "Paste the verification code from your starter terminal (hidden)",
                     true,
                 )?;
-                if typed.replace(' ', "") != self.code.replace(' ', "") {
+                if !typed
+                    .replace(' ', "")
+                    .eq_ignore_ascii_case(&self.code.replace(' ', ""))
+                {
                     return Err(io::Error::other("verification mismatch"));
                 }
                 out!("Verification matched. Waiting for starter approval.");
@@ -279,7 +288,7 @@ impl Secure<'_, '_> {
                 let Control::Offer(terms, at) = self.read(SETUP)? else {
                     return Err(invalid());
                 };
-                clock(at)?;
+                clock(now(), at)?;
                 let base = terms
                     .end
                     .checked_sub(state::ACTIVE)
@@ -293,7 +302,7 @@ impl Secure<'_, '_> {
                 let Control::Key(key, at) = self.read(SHORT)? else {
                     return Err(invalid());
                 };
-                clock(at)?;
+                clock(now(), at)?;
                 self.write(&Control::KeyAck(now()))?;
                 let Control::Activate = self.read(SHORT)? else {
                     return Err(invalid());
@@ -336,7 +345,7 @@ pub(super) fn run(
     key: Option<Zeroizing<Key>>,
 ) -> io::Result<()> {
     let ch = bridge.ch;
-    out!("wss://localhost:{} · Ctrl-C stops.", config.port);
+    out!("wss://localhost:{} · Ctrl-C stops.", config.port());
     let (room, secret, op) = match bridge.role {
         Role::Starter => {
             let room = random()?;
@@ -393,6 +402,7 @@ pub(super) fn run(
         }
         bridge.disconnected().map_err(io::Error::other)?;
         let mut delay = 100;
+        let mut warned = None;
         loop {
             let backoff = Duration::from_millis(delay + random::<1>()?[0] as u64);
             let began = Instant::now();
@@ -405,7 +415,7 @@ pub(super) fn run(
             delay = (delay * 2).min(3000);
             // Retire failed handshake state, never the original deadlines.
             match link
-                .resume()
+                .resume(&mut warned)
                 .and_then(|()| Secure::handshake(&mut link, &key, true))
             {
                 Ok(mut secure) => {
@@ -421,4 +431,29 @@ pub(super) fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_skew_allows_exactly_five_seconds_in_either_direction() {
+        for peer in [95, 100, 105] {
+            clock(100, peer).unwrap();
+        }
+        for peer in [94, 106] {
+            assert!(clock(100, peer).is_err());
+        }
+    }
+
+    #[test]
+    fn only_outer_ascii_spaces_are_ignored_in_invitations() {
+        let token = invite(&[1; 16], &[2; 32]);
+        assert!(parse_invite(&format!("  {} ", token.as_str())).is_ok());
+        for extra in ['\t', '\n', '\r', '\u{a0}'] {
+            assert!(parse_invite(&format!("{}{extra}", token.as_str())).is_err());
+        }
+        assert!(parse_invite(&format!("{} {}", &token[..40], &token[40..])).is_err());
+    }
 }
