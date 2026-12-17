@@ -32,6 +32,9 @@ extern "C" fn interrupt(_: libc::c_int) {
 
 const TICK: Duration = Duration::from_millis(60);
 const MAX_FRAME: usize = 64 * 1024;
+// Reject a mixed build before activation. This versions conversation
+// records only, independently of the local snapshot and invitation formats.
+const FRAME_VERSION: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +44,7 @@ enum Frame {
         role: Role,
         instance: [u8; 16],
     },
+    RequestReport,
     Report(Report),
     Update(Update),
     Stop,
@@ -69,16 +73,19 @@ fn receive(stream: &mut impl Read) -> io::Result<Frame> {
 }
 
 trait Frames {
+    // The Unix fixture has a blocking, length-prefixed reader. Only complete
+    // WebSocket messages support polling for local changes between rounds.
+    const HEARTBEAT: Option<Duration> = None;
     fn send(&mut self, frame: &Frame) -> io::Result<()>;
-    fn receive(&mut self) -> io::Result<Frame>;
+    fn receive(&mut self) -> io::Result<Option<Frame>>;
 }
 
 impl Frames for UnixStream {
     fn send(&mut self, frame: &Frame) -> io::Result<()> {
         send(self, frame)
     }
-    fn receive(&mut self) -> io::Result<Frame> {
-        receive(self)
+    fn receive(&mut self) -> io::Result<Option<Frame>> {
+        receive(self).map(Some)
     }
 }
 
@@ -152,6 +159,27 @@ impl Drop for Socket {
                 .is_ok_and(|m| m.ino() == *inode && m.file_type().is_socket())
         {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+// What can change locally while the peer is quiet. Include the receipt
+// for each entry so a new commit, listener drain or push prompts a round.
+#[derive(PartialEq)]
+struct Progress {
+    receipts: Vec<Handoff>,
+    pending: Option<u32>,
+    extended: bool,
+    finishing: bool,
+}
+
+impl Progress {
+    fn at(s: &State) -> Self {
+        Self {
+            receipts: s.chat.log.iter().map(|e| e.handoff).collect(),
+            pending: s.chat.pending.as_ref().map(|r| r.id),
+            extended: s.chat.extended,
+            finishing: s.chat.finishing,
         }
     }
 }
@@ -231,6 +259,10 @@ pub fn run(ch: &Channel, role: Role, path: &str, encrypted: bool, prepared: &Sta
 
 impl Bridge<'_> {
     fn stopped(&self) -> Result<bool> {
+        Ok(self.current()?.ended.is_some())
+    }
+
+    fn current(&self) -> Result<State> {
         let reason = if STOP.load(Ordering::Relaxed) {
             Some("owner stopped")
         } else if self
@@ -246,9 +278,8 @@ impl Bridge<'_> {
                 s.close(reason);
                 Ok(())
             })?;
-            return Ok(true);
         }
-        Ok(self.ch.read()?.ended.is_some())
+        self.ch.read()
     }
 
     fn serve(&mut self, socket: Socket) -> Result {
@@ -293,13 +324,13 @@ impl Bridge<'_> {
         send(
             stream,
             &Frame::Hello {
-                version: 1,
+                version: FRAME_VERSION,
                 role: self.role,
                 instance: self.instance,
             },
         )?;
         let Frame::Hello {
-            version: 1,
+            version: FRAME_VERSION,
             role,
             instance,
         } = receive(stream)?
@@ -329,16 +360,49 @@ impl Bridge<'_> {
         result
     }
 
-    fn rounds(&mut self, stream: &mut impl Frames) -> io::Result<()> {
+    fn rounds<F: Frames>(&mut self, stream: &mut F) -> io::Result<()> {
+        let mut last = None;
+        let mut waiting = false;
+        let mut peer = Instant::now();
         loop {
-            if self.stopped().map_err(io::Error::other)? {
+            let s = self.current().map_err(io::Error::other)?;
+            if s.ended.is_some() {
                 return Ok(());
             }
-            if self.role == Role::Joiner {
-                let report = self.ch.read().map_err(io::Error::other)?.chat.report();
-                stream.send(&Frame::Report(report))?;
+            if F::HEARTBEAT.is_some_and(|interval| peer.elapsed() >= interval * 2) {
+                return Err(ErrorKind::TimedOut.into());
             }
-            let frame = stream.receive()?;
+            // Only one report can be outstanding. A starter with new work
+            // may request one, including while a report is already in flight.
+            if !waiting {
+                let progress = Progress::at(&s);
+                let changed = last.as_ref() != Some(&progress) || s.retry_notice;
+                let due = F::HEARTBEAT.is_none_or(|interval| peer.elapsed() >= interval);
+                if self.role == Role::Joiner && (changed || due || s.chat.finishing) {
+                    stream.send(&Frame::Report(s.chat.report()))?;
+                    last = Some(progress);
+                    waiting = true;
+                } else if self.role == Role::Starter
+                    && F::HEARTBEAT.is_some()
+                    && last.is_some()
+                    && changed
+                {
+                    stream.send(&Frame::RequestReport)?;
+                    waiting = true;
+                }
+            }
+            let Some(frame) = stream.receive()? else {
+                continue;
+            };
+            if matches!(frame, Frame::RequestReport)
+                && self.role == Role::Joiner
+                && F::HEARTBEAT.is_some()
+            {
+                if !waiting {
+                    last = None;
+                }
+                continue;
+            }
             if matches!(frame, Frame::Stop) {
                 self.ch
                     .update(|s| {
@@ -348,9 +412,20 @@ impl Bridge<'_> {
                     .map_err(io::Error::other)?;
                 return Ok(());
             }
+            if self.role == Role::Joiner && !waiting {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            waiting = false;
+            peer = Instant::now();
             let (reply, close) = self
                 .ch
-                .update(|s| self.round(s, frame))
+                .update(|s| {
+                    let result = self.round(s, frame)?;
+                    if self.role == Role::Starter {
+                        last = Some(Progress::at(s));
+                    }
+                    Ok(result)
+                })
                 .map_err(io::Error::other)?;
             if self.stopped().map_err(io::Error::other)? {
                 return Ok(());

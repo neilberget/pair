@@ -1,6 +1,6 @@
 //! A fresh ordered Noise channel per attachment. The routing ticket and
 //! WebSocket epoch are deliberately insufficient to authenticate a peer.
-use super::{Role, loopback::Link};
+use super::{FRAME_VERSION, Role, loopback::Link};
 use pair_wire::{Key, Room, invalid};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{io, time::Duration};
@@ -27,6 +27,7 @@ fn builder<'a>(key: &'a Key, prologue: &'a [u8]) -> io::Result<snow::Builder<'a>
 fn context(room: Room, generation: u64) -> Vec<u8> {
     [
         b"pair1/trusted/starter/joiner/".as_slice(),
+        &[FRAME_VERSION],
         &room,
         &[u8::from(generation != 0)],
         &generation.to_be_bytes(),
@@ -105,7 +106,8 @@ impl<'a, 'b> Secure<'a, 'b> {
     }
 
     pub fn seal<T: Serialize>(&mut self, record: &T) -> io::Result<Vec<u8>> {
-        let plain = Zeroizing::new(serde_json::to_vec(&(1u8, record)).map_err(|_| invalid())?);
+        let plain =
+            Zeroizing::new(serde_json::to_vec(&(FRAME_VERSION, record)).map_err(|_| invalid())?);
         if plain.len() > PLAIN {
             return Err(invalid());
         }
@@ -120,15 +122,17 @@ impl<'a, 'b> Secure<'a, 'b> {
 
     pub fn read<T: DeserializeOwned>(&mut self, timeout: Duration) -> io::Result<T> {
         let bytes = self.link.receive(timeout)?;
+        self.open(&bytes)
+    }
+
+    pub fn open<T: DeserializeOwned>(&mut self, bytes: &[u8]) -> io::Result<T> {
         if !(TAG..=PLAIN + TAG).contains(&bytes.len()) {
             return Err(invalid());
         }
         let mut plain = Zeroizing::new(vec![0; bytes.len()]);
-        let n = self
-            .noise
-            .read_message(&bytes, &mut plain)
-            .map_err(failed)?;
-        let (1, record): (u8, T) = serde_json::from_slice(&plain[..n]).map_err(|_| invalid())?
+        let n = self.noise.read_message(bytes, &mut plain).map_err(failed)?;
+        let (FRAME_VERSION, record): (u8, T) =
+            serde_json::from_slice(&plain[..n]).map_err(|_| invalid())?
         else {
             return Err(invalid());
         };
@@ -159,11 +163,11 @@ mod tests {
             };
             b.enqueue(Role::Joiner, text).unwrap();
             let report = Frame::Report(b.report());
-            assert!(serde_json::to_vec(&(1, &report)).unwrap().len() <= PLAIN);
+            assert!(serde_json::to_vec(&(FRAME_VERSION, &report)).unwrap().len() <= PLAIN);
             let update = a.decide(b.report()).unwrap();
             if n + 1 == EXTENDED {
                 assert!(
-                    serde_json::to_vec(&(1, Frame::Update(update)))
+                    serde_json::to_vec(&(FRAME_VERSION, Frame::Update(update)))
                         .unwrap()
                         .len()
                         <= PLAIN

@@ -89,6 +89,17 @@ impl Relay {
         self.inspect = Arc::new(hook);
     }
 
+    // A new process at the same TLS endpoint with no memory of old rooms.
+    #[cfg(feature = "test-hooks")]
+    pub fn replacement(&self) -> io::Result<Self> {
+        Ok(Self {
+            listener: self.listener.try_clone()?,
+            tls: self.tls.clone(),
+            rooms: Arc::new(Mutex::new(Rooms::new(random()?))),
+            inspect: self.inspect.clone(),
+        })
+    }
+
     pub fn run(self, stop: &AtomicBool, mut log: impl Write) -> io::Result<()> {
         writeln!(
             log,
@@ -195,9 +206,14 @@ impl Relay {
                     let packet = {
                         let mut p = packet;
                         (self.inspect)(&mut p);
-                        // Empty DATA is impossible on the wire. In the test
-                        // harness it simulates losing this socket mid-send.
-                        if matches!(&p, Packet::Data(_, b) if b.is_empty()) {
+                        // Empty DATA is impossible on the wire. The test hook
+                        // can drop just the record (zero) or its socket too.
+                        if let Packet::Data(epoch, bytes) = &p
+                            && bytes.is_empty()
+                        {
+                            if *epoch == 0 {
+                                continue;
+                            }
                             break;
                         }
                         p

@@ -16,6 +16,7 @@ struct Server {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Vec<u8>>>,
     dir: PathBuf,
+    replacement: Option<Relay>,
 }
 
 impl Server {
@@ -23,6 +24,11 @@ impl Server {
         let dir = w.home.join("relay");
         let mut relay = Relay::bind(&dir).unwrap();
         relay.inspect(hook);
+        let replacement = relay.replacement().unwrap();
+        Self::serve(dir, relay, Some(replacement))
+    }
+
+    fn serve(dir: PathBuf, relay: Relay, replacement: Option<Relay>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let worker = thread::spawn(move || {
@@ -34,7 +40,13 @@ impl Server {
             stop,
             worker: Some(worker),
             dir,
+            replacement,
         }
+    }
+
+    fn restart(&mut self) {
+        self.finish();
+        *self = Self::serve(self.dir.clone(), self.replacement.take().unwrap(), None);
     }
 
     fn finish(&mut self) -> Vec<u8> {
@@ -616,3 +628,6 @@ fn redirected_invitation_and_noninteractive_approval_are_refused() {
     assert!(starter.read().contains("private relay configuration"));
     absent(&starter.output, b"pair1.");
 }
+
+#[path = "faults.rs"]
+mod faults;

@@ -20,7 +20,6 @@ use std::{
 use zeroize::Zeroizing;
 
 const SETUP: Duration = Duration::from_secs(state::PREPARE);
-const PEER: Duration = Duration::from_secs(30);
 const SHORT: Duration = Duration::from_secs(5);
 
 struct Config {
@@ -142,22 +141,29 @@ impl Link<'_> {
             if start.elapsed() >= timeout {
                 return Err(ErrorKind::TimedOut.into());
             }
-            if let Some(p) = pair_wire::read(self.socket()?, &mut false)? {
-                check(self.ch)?;
-                return match p {
-                    Packet::Close | Packet::Denied => {
-                        self.closed = true;
-                        Err(io::Error::other(
-                            "relay closed or refused room. Check the relay and invitation",
-                        ))
-                    }
-                    Packet::Pause => {
-                        self.paused = true;
-                        Err(ErrorKind::ConnectionReset.into())
-                    }
-                    _ => Ok(p),
-                };
+            if let Some(p) = self.poll()? {
+                return Ok(p);
             }
+        }
+    }
+
+    fn poll(&mut self) -> io::Result<Option<Packet>> {
+        let Some(p) = pair_wire::read(self.socket()?, &mut false)? else {
+            return Ok(None);
+        };
+        check(self.ch)?;
+        match p {
+            Packet::Close | Packet::Denied => {
+                self.closed = true;
+                Err(io::Error::other(
+                    "relay closed or refused room. Check the relay and invitation",
+                ))
+            }
+            Packet::Pause => {
+                self.paused = true;
+                Err(ErrorKind::ConnectionReset.into())
+            }
+            _ => Ok(Some(p)),
         }
     }
 
@@ -353,6 +359,8 @@ impl Secure<'_, '_> {
 }
 
 impl Frames for Secure<'_, '_> {
+    const HEARTBEAT: Option<Duration> = Some(Duration::from_secs(15));
+
     fn send(&mut self, frame: &Frame) -> io::Result<()> {
         if matches!(frame, Frame::Stop) {
             let bytes = self.seal(frame)?;
@@ -363,8 +371,12 @@ impl Frames for Secure<'_, '_> {
         }
         self.write(frame)
     }
-    fn receive(&mut self) -> io::Result<Frame> {
-        self.read(PEER)
+    fn receive(&mut self) -> io::Result<Option<Frame>> {
+        match self.link.poll()? {
+            None => Ok(None),
+            Some(Packet::Data(n, bytes)) if n == self.link.epoch => self.open(&bytes).map(Some),
+            _ => Err(invalid()),
+        }
     }
 }
 

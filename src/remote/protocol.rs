@@ -77,6 +77,7 @@ pub struct Update {
     next: Option<(usize, Message)>,
     receipts: Vec<Handoff>,
     limit: usize,
+    limit_confirmed: bool,
     finishing: bool,
     final_count: Option<usize>,
     close: bool,
@@ -186,7 +187,8 @@ impl Conversation {
                 .map(|e| (e.message.author, e.message.request.id, e.handoff))
                 .collect(),
             proposal: self.pending.clone(),
-            limit: self.limit(),
+            // Acknowledge the offer even while local sends are still frozen.
+            limit: if self.extended { EXTENDED } else { INITIAL },
             finishing: self.finishing,
             drained: self.sealed.is_some(),
         }
@@ -249,6 +251,7 @@ impl Conversation {
             next: self.log.get(ack).map(|e| (ack + 1, e.message.clone())),
             receipts: self.log[..ack].iter().map(|e| e.handoff).collect(),
             limit: if self.extended { EXTENDED } else { INITIAL },
+            limit_confirmed: self.extension_confirmed,
             finishing: self.finishing,
             final_count: self.sealed,
             close: report.drained,
@@ -265,12 +268,12 @@ impl Conversation {
                 entry.receipt(handoff)?;
             }
         }
-        match update.limit {
-            INITIAL if !self.extended => {}
-            EXTENDED if self.log.len() >= INITIAL => {
+        match (update.limit, update.limit_confirmed) {
+            (INITIAL, false) if !self.extended => {}
+            (EXTENDED, false) if self.log.len() == INITIAL && !self.extension_confirmed => {
                 self.extended = true;
-                self.extension_confirmed = true;
             }
+            (EXTENDED, true) if self.extended => self.extension_confirmed = true,
             _ => return Err("invalid budget update".into()),
         }
         if let Some((n, message)) = update.next {
@@ -374,6 +377,15 @@ mod tests {
         b.apply(a.decide(b.report()).unwrap()).unwrap();
         a.extend().unwrap();
         a.decide(b.report()).unwrap();
+        b.apply(a.decide(b.report()).unwrap()).unwrap();
+        // Lose the acknowledgment, then lose its confirmation. Neither side
+        // can send on the offer alone. Replaying the offer buys no extra slots.
+        let lost = b.report();
+        assert_eq!(lost.limit, EXTENDED);
+        assert!(a.enqueue(Starter, "too early".into()).is_err());
+        assert!(b.enqueue(Joiner, "too early".into()).is_err());
+        a.decide(b.report()).unwrap();
+        assert!(b.enqueue(Joiner, "still waiting".into()).is_err());
         b.apply(a.decide(b.report()).unwrap()).unwrap();
         b.enqueue(Joiner, "authorized".into()).unwrap();
         b.apply(a.decide(b.report()).unwrap()).unwrap();

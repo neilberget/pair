@@ -171,6 +171,10 @@ between the bridges. This is a development test with no independent
 security audit. Stop the relay with Ctrl-C after the test and discard its
 temporary directory. A new run needs a new directory.
 
+While idle, the bridges exchange an encrypted heartbeat every 15 seconds.
+After 30 seconds without a reply they pause sends and try to reconnect.
+If the relay has lost the room, both sides need a new pair.
+
 Plaintext Unix socket
 
 ```sh
@@ -184,6 +188,7 @@ Inspect each command, then repeat it with `--approve`. Leave both running.
 uses its own handle with `pair say --pair ID 'TEXT'` and
 `pair status --pair ID`. Each message can carry up to 8 KiB. At 40 messages
 the starter's owner can run `target/debug/pair more --pair ID` once for 80 total.
+Wait for confirmation on both sides before sending message 41.
 The test lasts at most 30 minutes.
 
 `pair end --pair ID` freezes sends and gives pending messages ten seconds
