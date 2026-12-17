@@ -1,7 +1,7 @@
-//! Owner-only, loopback-only setup. The relay is never an authority on the
-//! peer's identity, agreement, conversation or successful finish.
+//! Both direct and forwarded connections dial only IPv4 loopback. The relay
+//! is never an authority on identity, agreement, conversation or finish.
 use super::{
-    Bridge, Channel, Frame, Frames, Role,
+    Bridge, Channel, Frame, Frames, Role, Transport,
     noise::Secure,
     state::{self, now},
     terminal::{ask, check},
@@ -48,7 +48,7 @@ fn file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Config {
-    fn load(dir: &Path) -> io::Result<Self> {
+    fn load(dir: &Path, transport: Transport) -> io::Result<Self> {
         let meta = fs::symlink_metadata(dir)?;
         // SAFETY: geteuid has no preconditions.
         if !dir.is_absolute()
@@ -60,11 +60,26 @@ impl Config {
                 "use an absolute path to a private relay directory you own",
             ));
         }
-        let port = String::from_utf8(file(dir, "port")?)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|p| *p != 0)
-            .ok_or_else(invalid)?;
+        let port = match transport {
+            Transport::Loopback => String::from_utf8(file(dir, "port")?)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|p| *p != 0)
+                .ok_or_else(invalid)?,
+            Transport::Forwarded(port) => {
+                // Catch accidental copies of the starter's whole directory.
+                // Never open a creation key or take a destination from it.
+                for entry in fs::read_dir(dir)? {
+                    if entry?.file_name() != "ca.der" {
+                        return Err(io::Error::other(
+                            "use a directory containing only ca.der. If you copied create.key, stop the relay and start a fresh one",
+                        ));
+                    }
+                }
+                port
+            }
+            Transport::Socket => return Err(invalid()),
+        };
         Ok(Self {
             port,
             ca: file(dir, "ca.der")?,
@@ -74,6 +89,21 @@ impl Config {
     fn connect(&self) -> io::Result<Client> {
         pair_wire::connect(self.port, self.ca.clone())
     }
+}
+
+// Exercise the same TLS and WebSocket upgrade as the bridge, then disconnect
+// without sending a routing packet, reserving a session or asking for a token.
+pub fn check_forward(dir: &str, port: u16) -> crate::Result {
+    let config = Config::load(Path::new(dir), Transport::Forwarded(port))
+        .map_err(|e| format!("forwarded relay configuration: {e}"))?;
+    let mut ws = config.connect().map_err(|e| {
+        format!(
+            "cannot verify wss://localhost:{port}: {e}. Check the tunnel and this relay's ca.der"
+        )
+    })?;
+    let _ = ws.close(None);
+    out!("Verified wss://localhost:{port} with ca.der. No room joined.");
+    Ok(())
 }
 
 fn invite(room: &Room, secret: &Key) -> Zeroizing<String> {
@@ -260,7 +290,7 @@ impl Secure<'_, '_> {
     fn approve(&mut self, terms: &Terms) -> io::Result<()> {
         let t = terms.end % 86400;
         out!(
-            "Trusted pair · {:?} · {} · wss://localhost:{}\nEnds {:02}:{:02}:{:02} UTC (within 30 minutes). 40 messages total, up to 80 with starter owner approval.\nBoth agents keep their current tools. They can send text without asking again and wake one another. Both homes keep plaintext logs.",
+            "Trusted pair · {:?} · {} · wss://localhost:{}\nEnds {:02}:{:02}:{:02} UTC (within 30 minutes). 40 messages total, up to 80 with starter owner approval.\nBoth agents keep their current tools. They can send text off this computer without asking again and wake one another. Both homes keep plaintext logs.",
             self.link.role,
             self.link.ch.id,
             self.link.config.port,
@@ -380,13 +410,10 @@ impl Frames for Secure<'_, '_> {
     }
 }
 
-pub(super) fn run(bridge: &mut Bridge<'_>, dir: &Path) -> io::Result<()> {
+pub(super) fn run(bridge: &mut Bridge<'_>, dir: &Path, transport: Transport) -> io::Result<()> {
     let ch = bridge.ch;
-    let config = Config::load(dir)?;
-    out!(
-        "Encrypted loopback test · wss://localhost:{} · Ctrl-C stops.",
-        config.port
-    );
+    let config = Config::load(dir, transport)?;
+    out!("wss://localhost:{} · Ctrl-C stops.", config.port);
     let (room, secret, op) = match bridge.role {
         Role::Starter => {
             let room = random()?;

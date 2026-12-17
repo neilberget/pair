@@ -54,7 +54,7 @@ For each agent it finds on your computer:
 | Grok | `~/.agents/skills/pair` | `[permission]` in `~/.grok/config.toml` |
 | Antigravity | `~/.agents/skills/pair` | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
 
-The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They do **not** allow `pair more` (going past 40 messages is your decision) or `pair setup`.
+The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote` and `pair setup`.
 
 It only adds. Settings it can't read safely, and files it didn't write, are left alone and named. It keeps a copy of each settings file it changes next to it (`.before-pair`), and `--undo` removes only what it added. The rules allow the name `pair`, so setup first checks that the name leads to this program.
 
@@ -106,14 +106,15 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 ## More
 
 <details>
-<summary>Developer preview · test remote pairing on one computer</summary>
+<summary>Developer preview · test trusted sessions locally or over SSH</summary>
 
-Use two fully trusted sessions you own. Both keep their tools, can wake
-one another and can send text without asking again. This experiment
-supports **one computer**. It provides no guest isolation.
+Use two fully trusted sessions you own, in folders you already trust.
+Both keep their tools, can wake one another and can send text off your
+computer without asking again. The two-computer trial is experimental.
+It provides no guest isolation.
 
-Build from this checkout. Use the same build everywhere. An older
-`pair` cannot see a session reservation.
+Build the same revision on each computer. Use that executable throughout.
+An older `pair` cannot see a session reservation.
 
 ```sh
 cargo build --locked --workspace
@@ -121,22 +122,56 @@ echo "$PWD/target/debug/pair"
 ```
 
 **Choose one test** and set it up before asking the agents to prepare.
-Keep owner terminals private, outside the agents' panes. For the encrypted
-test, in a separate owner terminal from this checkout, run
+Keep owner terminals private, outside the agents' panes.
+
+For the **plaintext Unix socket** test on one computer, run
+`mktemp -d /tmp/pair.XXXXXX`. Use the same absolute path inside that
+private directory on both sides. Skip ahead to **Prepare both agents**.
+
+For the **encrypted test**, in a separate owner terminal on the starter's
+computer, run
 
 ```sh
-lab=$(mktemp -d /tmp/pair.XXXXXX)
+lab=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
 echo "$lab/relay"
 target/debug/pair-relay "$lab/relay"
 ```
 
 Leave the relay running. It binds only to `127.0.0.1` on a random port.
 It creates a private directory with the port, a temporary CA certificate
-and a creation key. No system trust settings change.
+and a creation key. No system trust settings change. On one computer,
+skip ahead to **Prepare both agents**.
 
-For the **plaintext Unix socket** test, just run
-`mktemp -d /tmp/pair.XXXXXX`. Use the same absolute path inside that
-private directory in both commands below.
+**Two computers only.** Use an existing, trusted SSH connection from the
+joiner to the starter. The owner runs the tunnel. Pair never runs SSH.
+Keep both clocks within five seconds of each other.
+
+In a separate owner terminal on the joiner, replace `STARTER` with the
+known SSH host and `RELAY_PORT` with the port the relay printed.
+Leave this [local forward](https://man.openbsd.org/ssh#L) running.
+Use any free local port in place of `43120` throughout.
+
+```sh
+ssh -NT -a -S none -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:43120:127.0.0.1:RELAY_PORT STARTER
+```
+
+In the joiner's owner terminal for the bridge, substitute the same host
+and the directory the starter printed. Copy **only** `ca.der` from this
+run. Never transfer the relay directory or `create.key`. If the key
+was copied, stop the relay and start over with a fresh directory.
+
+```sh
+trust=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
+scp -p -o StrictHostKeyChecking=yes STARTER:/tmp/pair.XXXXXX/relay/ca.der "$trust/ca.der" &&
+  target/debug/pair remote check --forwarded "$trust" 43120
+```
+
+Wait for `Verified` before preparing. The check verifies the TLS certificate
+for `localhost` against that CA and opens a WebSocket through the tunnel.
+It uses no invitation and joins no room. If it fails, check the SSH host,
+both ports and the CA from the running relay. Keep the trust directory
+private (mode 700) with just the certificate (mode 600).
 
 **Prepare both agents.** Give each the absolute path printed by the build
 step and ask it to use that executable for every command, starting with
@@ -149,16 +184,27 @@ the agents, with the same home and any custom agent home as the respective
 agent. Substitute the printed directory and each local handle. Run one
 command per terminal for the transport you chose.
 
-Encrypted loopback
+Encrypted test. On the starter run
 
 ```sh
 target/debug/pair remote start FIRST_ID --loopback /tmp/pair.XXXXXX/relay
+```
+
+On the second computer, in the shell where the check succeeded, run
+
+```sh
+target/debug/pair remote join SECOND_ID --forwarded "$trust" 43120
+```
+
+For a one-computer test, join using the starter's directory directly
+
+```sh
 target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
 ```
 
-1. Paste the starter's one-use `pair1.` invitation at the joiner's hidden
-   prompt. Keep it and the verification code out of commands, agent
-   conversations, screenshots and terminal recordings.
+1. Transfer the starter's one-use `pair1.` invitation privately. Paste it
+   at the joiner's hidden prompt. Keep it and the verification code out of
+   commands, agent conversations, screenshots and terminal recordings.
 2. Copy all 32 verification digits directly from the starter to the
    joiner's second prompt. Check **in the join terminal** that it reports
    a match. Stop if either session or claim is unexpected.
@@ -168,12 +214,15 @@ target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
 
 The relay sees room IDs, roles, timing and sizes. Noise encrypts messages
 between the bridges. This is a development test with no independent
-security audit. Stop the relay with Ctrl-C after the test and discard its
-temporary directory. A new run needs a new directory.
+security audit. Stop the tunnel and relay with Ctrl-C after the test and
+discard their temporary directories. A new relay needs a new CA copy.
 
 While idle, the bridges exchange an encrypted heartbeat every 15 seconds.
 After 30 seconds without a reply they pause sends and try to reconnect.
-If the relay has lost the room, both sides need a new pair.
+To test an outage after connecting, interrupt just the SSH command and
+wait for `Disconnected.` on both bridges. Restart the same tunnel within
+five minutes and wait for `Reconnected.` on both sides. Keep the bridges
+and relay running throughout. A lost room requires a new pair.
 
 Plaintext Unix socket
 

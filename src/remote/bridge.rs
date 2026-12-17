@@ -5,11 +5,12 @@ mod noise;
 mod terminal;
 
 use super::{
-    preview,
+    Transport, preview,
     protocol::{Handoff, Report, Role, Update},
     state::{self, Channel, State, now},
 };
 use crate::{Result, agents, store::at};
+pub(super) use loopback::check_forward;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -195,7 +196,13 @@ struct Bridge<'a> {
     agreed_start: Option<u64>,
 }
 
-pub fn run(ch: &Channel, role: Role, path: &str, encrypted: bool, prepared: &State) -> Result {
+pub(super) fn run(
+    ch: &Channel,
+    role: Role,
+    path: &str,
+    transport: Transport,
+    prepared: &State,
+) -> Result {
     let _lifetime = ch.exclusive("bridge")?.ok_or("bridge already running")?;
     let agent = agents::named(&prepared.agent)?;
     let (push, home) = state::push_config(&agent)?;
@@ -206,10 +213,10 @@ pub fn run(ch: &Channel, role: Role, path: &str, encrypted: bool, prepared: &Sta
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut instance))
         .map_err(|e| e.to_string())?;
-    let socket = if encrypted {
-        None
-    } else {
-        Some(Socket::open(Path::new(path), role)?)
+    let path = Path::new(path);
+    let socket = match transport {
+        Transport::Socket => Some(Socket::open(path, role)?),
+        _ => None,
     };
     // SAFETY: only this single-threaded foreground process installs the
     // handler. The handler performs just an atomic store.
@@ -238,7 +245,7 @@ pub fn run(ch: &Channel, role: Role, path: &str, encrypted: bool, prepared: &Sta
     out!("Waiting for the other owner.");
     let result = match socket {
         Some(socket) => bridge.serve(socket),
-        None => loopback::run(&mut bridge, Path::new(path))
+        None => loopback::run(&mut bridge, path, transport)
             .map_err(|e| format!("loopback stopped: {e}")),
     };
     ch.update(|s| {
@@ -436,6 +443,8 @@ impl Bridge<'_> {
             if self.start.is_none() {
                 self.start = Some(Instant::now());
                 out!("Connected.");
+            } else if s.lost.is_some() {
+                out!("Reconnected.");
             }
             self.dispatch().map_err(io::Error::other)?;
             if close {

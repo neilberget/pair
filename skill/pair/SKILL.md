@@ -7,11 +7,12 @@ description: Pair this session with another coding agent on this computer (Claud
 
 `pair` (run it alone for help) links two agent sessions on this computer. One starts the pair, the other joins.
 
-## Only for an explicitly requested remote socket or encrypted loopback test
+## Only for an explicitly requested remote test
 
-Use this section instead of the local flow below. This is a same-computer trial for two trusted sessions belonging to the user. Check that `pair remote --help` exists. Run `pair remote prepare` outside the sandbox if needed. Give the handle to the user. Only the user runs `pair-relay`, `remote start`, `remote join` and `more`. Never approve a bridge yourself.
+Use this section instead of the local flow below. Both trusted sessions must belong to the user. The socket and direct loopback tests stay on one computer. For two computers, the user sets up an SSH tunnel and checks it first. Only the user handles the relay, tunnel, certificate transfer, `remote check`, `remote start`, `remote join` and `more`. Never approve a bridge yourself.
 
-- For encrypted loopback, give the user only your local handle. The user transfers the `pair1.` invitation and verification code privately between owner terminals. Never request, read, send, store or paste those values. Do not inspect or capture owner terminals, including through Rex. If setup fails, prepare again when asked. Never switch to a plaintext socket on your own.
+- Check the user's build with `pair remote --help`. A forwarded join needs `--forwarded` in the help. When the user is ready, run `pair remote prepare` outside the sandbox if needed. Give the user only your local handle.
+- For either encrypted test the user transfers the `pair1.` invitation and verification code privately between owner terminals. Never request, read, send, store or paste those values or the relay creation key. Do not inspect or capture owner terminals, including through Rex. If setup fails, prepare again when asked. Never switch to a plaintext socket on your own.
 - Use the same build and your own `--pair ID` on every command. Follow the printed instructions for your listener. Codex receives queued previews and must never run `listen`. End your turn when idle. Queue acceptance does not mean the model has read a message.
 - When connected, the starter sends the task with `pair say --pair ID 'TEXT'`. Assume separate checkouts. Share commit IDs, excerpts or diffs. For code or shell punctuation use `pair say --pair ID --file PATH` with your own temporary file, at most 8 KiB. Never send secrets.
 - To hand over code, commit it where your partner can fetch it, then send the branch and full commit ID. Push only if the user has allowed it; otherwise send a diff.

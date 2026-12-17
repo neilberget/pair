@@ -71,6 +71,12 @@ struct Screen {
 
 impl Screen {
     fn open(w: &World, verb: &str, id: &str, dir: &Path) -> Self {
+        Self::command(
+            w,
+            &["remote", verb, id, "--loopback", dir.to_str().unwrap()],
+        )
+    }
+    fn command(w: &World, args: &[&str]) -> Self {
         let (master, slave) = terminal();
         // SAFETY: master is an open descriptor for our isolated test PTY.
         assert_eq!(
@@ -78,10 +84,7 @@ impl Screen {
             0
         );
         let child = w
-            .command(
-                PLAIN,
-                &["remote", verb, id, "--loopback", dir.to_str().unwrap()],
-            )
+            .command(PLAIN, args)
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap())
@@ -631,3 +634,6 @@ fn redirected_invitation_and_noninteractive_approval_are_refused() {
 
 #[path = "faults.rs"]
 mod faults;
+
+#[path = "forwarded.rs"]
+mod forwarded;

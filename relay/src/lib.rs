@@ -103,7 +103,7 @@ impl Relay {
     pub fn run(self, stop: &AtomicBool, mut log: impl Write) -> io::Result<()> {
         writeln!(
             log,
-            "Loopback test relay on {}. Ctrl-C stops.",
+            "Loopback test relay on {}. Ctrl-C stops.\nFor a forwarded join, copy only ca.der. Keep create.key on this computer.",
             self.listener.local_addr()?
         )?;
         let mut window = Instant::now();

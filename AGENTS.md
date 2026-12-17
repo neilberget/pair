@@ -24,11 +24,14 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - `src/setup.rs`: `pair setup`, which edits other programs' settings
 - `src/rex.rs`: opening a pane in the Rex terminal, and finding our own
 - `src/store.rs`: the files in `~/.local/state/pair/` (layout at the top) and locks
-- `src/remote/`: same-owner Unix socket and encrypted loopback tests. Keep its snapshot,
+- `src/remote/`: same-owner Unix socket and encrypted tests. Keep its snapshot,
   session checks and wake receipts separate from ordinary local pairs.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.
+  For two computers the owner forwards a local port over SSH. Both clients
+  still dial only IPv4 loopback. Forwarded joins use only `ca.der` and a
+  local port. Never copy the relay directory or `create.key`.
 - `skill/pair/SKILL.md`: what agents are told. Also compiled into the program
 - `install.sh`: template of the public installer. It refuses to run until
   `scripts/stamp-installer.sh` has filled in a version and checksums
@@ -36,7 +39,8 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   for `codex`, `rex`, `ps` and `lsof`. No real agent is started
 - `tests/support/remote.rs`: two temporary homes and foreground bridges.
   `tests/support/loopback.rs` adds a relay with a temporary CA and simulated
-  owner prompts. Tests need Unix sockets, loopback TCP and pseudoterminals.
+  owner prompts. `tests/support/forwarded.rs` models the tunnel with a TCP
+  forwarder. Tests need Unix sockets, loopback TCP and pseudoterminals.
   Never enter real owner approvals or paste invitations into agent context.
 
 ## Decisions to keep

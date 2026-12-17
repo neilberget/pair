@@ -915,10 +915,16 @@ fn loopback_is_explicit_and_owner_only() {
     let w = World::new();
     let help = w.ok(PLAIN, &["remote", "--help"]);
     assert!(help.contains("--loopback DIR") && help.contains("--socket PATH"));
+    assert!(help.contains("--forwarded DIR PORT"));
+    let check = ["remote", "check", "--forwarded", "/tmp", "42000"];
+    assert!(w.run(CODEX, &check).err.contains("owner terminal"));
+    assert!(w.run(PLAIN, &check).err.contains("terminal"));
     for verb in ["start", "join"] {
-        let args = ["remote", verb, "rabc123", "--loopback", "/tmp"];
-        assert!(w.run(CODEX, &args).err.contains("owner terminal"));
-        assert!(w.run(PLAIN, &args).err.contains("terminal"));
-        assert_ne!(w.run(CODEX, &[verb, "--loopback", "/tmp"]).code, 0);
+        for options in [&["--loopback", "/tmp"][..], &["--forwarded", "/tmp", "42000"]] {
+            let args = [&["remote", verb, "rabc123"][..], options].concat();
+            assert!(w.run(CODEX, &args).err.contains("owner terminal"));
+            assert!(w.run(PLAIN, &args).err.contains("terminal"));
+            assert_ne!(w.run(CODEX, &[&[verb][..], options].concat()).code, 0);
+        }
     }
 }
