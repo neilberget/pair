@@ -266,9 +266,9 @@ pub(super) fn run(
     if s.ended.as_deref() == Some("finished")
         && !s.ended_here
         && bridge.push.is_some()
-        && !bridge.push(&format!("[pair] {} ended · finished", ch.id))
+        && !STOP.load(Ordering::Relaxed)
     {
-        out!("Could not queue the end notice.");
+        bridge.push(&format!("[pair] {} ended · finished", ch.id), true);
     }
     super::summary(&s);
     result
@@ -393,7 +393,9 @@ impl Bridge<'_> {
             // may request one, including while a report is already in flight.
             if !waiting {
                 let progress = Progress::at(&s);
-                let changed = last.as_ref() != Some(&progress) || s.retry_notice;
+                let changed = last.as_ref() != Some(&progress)
+                    || s.retry_notice
+                    || (self.push.is_some() && !s.notices.is_empty());
                 let due = F::HEARTBEAT.is_none_or(|interval| peer.elapsed() >= interval);
                 if self.role == Role::Joiner && (changed || due || s.chat.finishing) {
                     stream.send(&Frame::Report(s.chat.report()))?;
@@ -513,14 +515,16 @@ impl Bridge<'_> {
         }
         for (i, old) in previous.into_iter().enumerate() {
             let e = &s.chat.log[i];
-            if old != Handoff::Failed
-                && e.handoff == Handoff::Failed
-                && e.message.author == self.role
-            {
-                s.notice(format!(
-                    "Request {} stored but peer wake failed.",
-                    e.message.request.id
-                ));
+            if old == e.handoff || e.message.author != self.role {
+                continue;
+            }
+            let id = e.message.request.id;
+            match e.handoff {
+                Handoff::Failed => s.notice(format!("Request {id} stored but peer wake failed.")),
+                Handoff::Dispatching => s.notice(format!(
+                    "Request {id} stored but peer wake unconfirmed. Do not resubmit."
+                )),
+                _ => {}
             }
         }
         if !at_limit && s.chat.peer_stored == s.chat.limit() && !s.chat.finishing {
@@ -553,68 +557,102 @@ impl Bridge<'_> {
         if self.push.is_none() {
             return Ok(());
         }
-        loop {
-            let work = self.ch.update(|s| {
-                if s.ended.is_some() || STOP.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                if let Some(i) = s.next_incoming() {
-                    let e = &mut s.chat.log[i];
-                    e.handoff = Handoff::Dispatching;
-                    return Ok(Some((Some(i), preview(self.ch, i, e))));
-                }
-                if !s.notices.is_empty() {
-                    return Ok(Some((None, format!("[pair] {}", s.notices.remove(0)))));
-                }
-                Ok(None)
-            })?;
-            let Some((index, text)) = work else {
-                return Ok(());
-            };
-            if self.stopped()? {
-                return Ok(());
+        // At most one incoming message per round. Return to the peer
+        // between queue calls so slow notices cannot stack up timeouts.
+        let work = self.ch.update(|s| {
+            if s.ended.is_some() || STOP.load(Ordering::Relaxed) {
+                return Ok(None);
             }
-            let ok = self.push(&text);
-
-            self.ch.update(|s| {
-                if let Some(i) = index {
-                    s.chat.log[i].handoff = if ok { Handoff::Queued } else { Handoff::Failed };
-                }
-                s.wake_error |= !ok;
-                Ok(())
-            })?;
-            if !ok {
-                out!("Local wake failed. Check pair log --pair {}", self.ch.id);
+            if let Some(i) = s.next_incoming() {
+                let e = &mut s.chat.log[i];
+                e.handoff = Handoff::Dispatching;
+                return Ok(Some((Some(i), preview(self.ch, i, e))));
             }
+            if !s.notices.is_empty() {
+                return Ok(Some((None, format!("[pair] {}", s.notices.remove(0)))));
+            }
+            Ok(None)
+        })?;
+        let Some((index, text)) = work else {
+            return Ok(());
+        };
+        if self.stopped()? {
+            return Ok(());
         }
+        let result = self.push(&text, false);
+        self.ch.update(|s| {
+            if let Some(i) = index {
+                s.chat.log[i].handoff = result;
+            }
+            s.wake_error |= result != Handoff::Queued;
+            Ok(())
+        })
     }
 
-    fn push(&self, text: &str) -> bool {
+    // Keep the Unix fixture below its three-second socket timeout. On the
+    // encrypted link allow a cold queue process more time, still well below
+    // a heartbeat. An end notice runs only after a normal close.
+    fn push(&self, text: &str, end_notice: bool) -> Handoff {
         let Some((program, args)) = self.push.as_ref().and_then(|v| v.split_first()) else {
-            return false;
+            return Handoff::Failed;
         };
         let args = args
             .iter()
             .map(|a| agents::fill(a, &[("message", text), ("session", &self.session)]));
-        let Ok(mut child) = Command::new(program)
+        let mut child = match Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-        else {
-            return false;
-        };
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) && !STOP.load(Ordering::Relaxed) {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) => sleep(Duration::from_millis(15)),
-                Err(_) => break,
+        {
+            Ok(child) => child,
+            Err(e) => {
+                out!(
+                    "Could not start local queue: {e}. Check pair log --pair {}",
+                    self.ch.id
+                );
+                return Handoff::Failed;
             }
-        }
+        };
+        let timeout = Duration::from_secs(if self.agreed_start.is_some() { 5 } else { 2 });
+        let start = Instant::now();
+        let mut checked = start;
+        let reason = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Handoff::Queued,
+                Ok(Some(status)) => {
+                    out!(
+                        "Local queue returned {status}. Check pair log --pair {}",
+                        self.ch.id
+                    );
+                    return Handoff::Failed;
+                }
+                Err(_) => break "status unavailable",
+                Ok(None) => {}
+            }
+            if STOP.load(Ordering::Relaxed) {
+                break "interrupted";
+            }
+            if start.elapsed() >= timeout {
+                break "timed out";
+            }
+            if !end_notice && checked.elapsed() >= TICK {
+                if self.stopped().unwrap_or(true) {
+                    break "bridge stopped";
+                }
+                checked = Instant::now();
+            }
+            sleep(Duration::from_millis(15));
+        };
         let _ = child.kill();
         let _ = child.wait();
-        false
+        // The tool may already have enqueued the preview. Keep the
+        // original persisted intent so it will never be attempted again.
+        out!(
+            "Local queue {reason}. Handoff unconfirmed. Check pair log --pair {}",
+            self.ch.id
+        );
+        Handoff::Dispatching
     }
 }

@@ -269,6 +269,12 @@ the starter's owner can run `pair more --pair ID` once for 80 total.
 Wait for confirmation on both sides before sending message 41.
 The test lasts at most 30 minutes.
 
+Check `pair status --pair ID` for delivery. A stored message can still
+have an unconfirmed handoff if the queue command timed out or was
+interrupted. It may already have reached the agent. Read the numbered
+entry with `pair log N --pair ID`. The bridge never retries the wake,
+and the sender should not resubmit the message.
+
 `pair end --pair ID` freezes sends and gives pending messages ten seconds
 to finish. Ctrl-C stops the local bridge immediately. A disconnected peer
 can take up to five minutes to give up. A stopped bridge cannot resume.

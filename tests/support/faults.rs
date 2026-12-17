@@ -369,6 +369,76 @@ fn crash_before_storage_and_offline_end_leave_delivery_unknown() {
 }
 
 #[test]
+fn a_slow_encrypted_queue_can_confirm_after_two_seconds() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#"sleep 2.4
+printf '%s\n' "$@" >> "$HOME/codex-calls""#,
+    );
+    t.a.ok(CLAUDE, &["say", "--pair", &t.x, MARKER]);
+    wait(|| {
+        t.a.ok(CLAUDE, &["status", "--pair", &t.x])
+            .contains("handed to agent queue")
+    });
+    t.b.ok(CODEX, &["end", "--pair", &t.y]);
+    t.finished();
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+    assert!(!t.right.read().contains("Disconnected."));
+}
+
+#[test]
+fn timed_out_push_is_unconfirmed_and_never_repeated() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#"printf '%s\n' "$@" >> "$HOME/codex-calls"
+exec sleep 30"#,
+    );
+    let send = submit(&t.a, CLAUDE, &t.x, MARKER);
+    t.right.until("Local queue timed out. Handoff unconfirmed");
+    assert!(send.wait_with_output().unwrap().status.success());
+    let notice = t.a.ok(
+        CLAUDE,
+        &["listen", "--once", "--timeout", "3", "--pair", &t.x],
+    );
+    assert!(notice.contains("Request 1 stored but peer wake unconfirmed. Do not resubmit."));
+    t.b.ok(CODEX, &["end", "--pair", &t.y]);
+    t.finished();
+    for (w, who, id) in [(&t.a, CLAUDE, &t.x), (&t.b, CODEX, &t.y)] {
+        let log = w.ok(who, &["log", "--pair", id]);
+        assert!(log.contains("peer-stored · handoff unconfirmed"), "{log}");
+        assert_eq!(log.matches(MARKER).count(), 1);
+    }
+    assert_eq!(t.b.read("codex-calls").matches(MARKER).count(), 1);
+}
+
+#[test]
+fn interrupt_preempts_a_running_push() {
+    let mut t = Trial::active(|_| {});
+    t.b.script(
+        "codex",
+        r#": > "$HOME/entered"
+exec sleep 30"#,
+    );
+    let send = submit(&t.a, CLAUDE, &t.x, MARKER);
+    wait(|| t.b.home.join("entered").exists());
+    let start = Instant::now();
+    // SAFETY: signal only this test's unreaped foreground bridge.
+    assert_eq!(
+        unsafe { libc::kill(t.right.owner.child.id() as i32, libc::SIGINT) },
+        0
+    );
+    t.right.exit(true);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    t.left.exit(true);
+    let _ = send.wait_with_output().unwrap();
+    let log = t.b.ok(CODEX, &["log", "--pair", &t.y]);
+    assert!(log.contains("handoff unconfirmed") && log.contains("owner stopped"));
+    assert!(!t.b.home.join("codex-calls").exists());
+}
+
+#[test]
 fn crash_on_either_side_of_the_push_keeps_an_unconfirmed_receipt() {
     for accepted in [false, true] {
         let mut t = Trial::active(|_| {});

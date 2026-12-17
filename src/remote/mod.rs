@@ -43,7 +43,8 @@ Tests allow messages and agent wake-ups for up to 30 minutes.
 Leave both commands running. Ctrl-C stops.
 
 Use --pair ID on every say, listen, log, status and end. Use the ID from
-this side's prepare. At 40 messages the starter's owner can run
+this side's prepare. A queue timeout leaves the handoff unconfirmed.
+Read the log and do not resubmit. At 40 messages the starter's owner can run
 pair more --pair ID once to allow 80 total. This does not extend the timer.";
 
 fn owner() -> Result {
@@ -260,7 +261,7 @@ pub fn command(verb: &str, args: Args) -> Result {
                 );
             }
             if s.wake_error {
-                out!("A local queue handoff failed. Read the log.");
+                out!("A local queue handoff failed or is unconfirmed. Read the log.");
             }
             for (i, e) in s.chat.log.iter().enumerate() {
                 out!("{}", heading(&s, i, e));
