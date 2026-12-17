@@ -98,11 +98,49 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 
 1. **Who is who.** Each agent gives the commands it runs its own session ID, for example `CODEX_THREAD_ID`. `pair start` writes down the first session's ID, and `pair join <id>` the second's.
 2. **Sending.** On `pair say`, the command looks up the session that ran it, finds the pair it is in, and addresses the message to the other member. That is why agents never have to name a recipient, and why several pairs can run at once.
-3. **Receiving.** For Codex, the message is handed to that exact session with `codex queue`. For the others, it goes into that member's inbox file, which the session watches with `pair listen` in the background. Either way it starts the agent's next turn if it was idle.
+3. **Receiving.** For Codex, `codex queue` accepts the message for that exact session. A busy session may see it only after its current turn ends. For the others, the session watches its inbox file with `pair listen` in the background. A stopped listener can pick up missed messages when it restarts.
 
 Every message is also kept in the pair's log, which is what `pair log` shows.
 
 ## More
+
+<details>
+<summary>Developer preview · test remote pairing on one computer</summary>
+
+This checkout can simulate two machines using a private Unix socket. It
+only supports two fully trusted sessions you own. Both keep their normal
+tools and can influence one another. There is no encryption, guest
+isolation or network connection in this experiment.
+
+1. Build with `cargo build --locked`. Use the same build in every shell,
+   including the agents' shells. Older builds cannot see reservations.
+2. Ask each session to run `pair remote prepare`. It may need permission
+   to write state outside its sandbox. Each gets its own local handle.
+3. In a separate owner terminal run `mktemp -d /tmp/pair.XXXXXX`.
+   Use that same directory and the respective handles in two owner terminals.
+   Keep each terminal in the same environment as its agent, including its
+   home directory and any custom agent home.
+
+   ```sh
+   pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
+   pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
+   ```
+
+   Inspect the session and folder in each terminal. Repeat each command
+   with `--approve` within ten minutes. Both stay in the foreground.
+   Approval lets each agent exchange messages and wake its partner
+   without further prompts. Neither owner command is allowed by `pair setup`.
+4. The starter gets a ready notice. Each agent uses its **own** handle
+   on every command, including `pair say --pair ID 'TEXT'` and
+   `pair status --pair ID`. Allow up to 8 KiB per message. At 40 messages
+   the starter's owner can run `pair more --pair ID` once for 80 total.
+
+`pair end --pair ID` freezes sends and gives pending messages up to ten
+seconds to finish. Ctrl-C stops the local bridge immediately. The other
+side can take up to five minutes to detect a lost peer and give up.
+The pair expires after 30 minutes. A stopped bridge cannot be resumed.
+Plaintext logs remain under `~/.local/state/pair/remote/ID/`.
+</details>
 
 <details>
 <summary>The commands</summary>

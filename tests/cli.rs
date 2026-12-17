@@ -600,6 +600,7 @@ fn setup_shows_then_adds_then_takes_back() {
     for (file, text) in w.files() {
         if !file.contains("skills/") && !file.contains("state/") {
             assert!(!text.contains("pair more") && !text.contains("\"more\"") && !text.contains("pair setup *"), "{file}");
+            assert!(!text.contains("pair remote") && !text.contains("\"remote\""), "{file}");
         }
     }
 
@@ -809,3 +810,6 @@ fn the_record_overwrites_no_other_file() {
     assert_eq!(w.read("precious"), "mine");
     assert!(w.setup(&["--undo"]).out.contains("Done."));
 }
+
+#[path = "support/remote.rs"]
+mod remote;

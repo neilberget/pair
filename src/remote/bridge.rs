@@ -1,0 +1,474 @@
+//! Foreground owner bridge. The Unix socket is a same-user test fixture,
+//! NOT an authenticated transport. Only the two live processes can resume.
+use super::{
+    preview,
+    protocol::{Handoff, Report, Role, Update},
+    state::{self, Channel, State, now},
+};
+use crate::{Result, agents, store::at};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn interrupt(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+const TICK: Duration = Duration::from_millis(60);
+const MAX_FRAME: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Frame {
+    Hello {
+        version: u8,
+        role: Role,
+        instance: [u8; 16],
+    },
+    Report(Report),
+    Update(Update),
+    Stop,
+}
+
+fn send(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
+    let bytes = serde_json::to_vec(frame)?;
+    if bytes.len() > MAX_FRAME {
+        return Err(io::Error::from(ErrorKind::InvalidData));
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
+fn receive(stream: &mut impl Read) -> io::Result<Frame> {
+    let mut size = [0; 4];
+    stream.read_exact(&mut size)?;
+    let len = u32::from_be_bytes(size) as usize;
+    if len > MAX_FRAME {
+        return Err(io::Error::from(ErrorKind::InvalidData));
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(|_| io::Error::from(ErrorKind::InvalidData))
+}
+
+struct Socket {
+    path: PathBuf,
+    bound: Option<(UnixListener, u64)>,
+}
+
+impl Socket {
+    fn open(path: &Path, role: Role) -> Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|_| path.is_absolute() && path.file_name().is_some())
+            .ok_or("socket needs an absolute path")?;
+        let dir = at(parent, fs::canonicalize(parent))?;
+        let meta = at(&dir, dir.metadata())?;
+        // SAFETY: geteuid has no preconditions.
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("use a private socket directory you own (mode 700)".into());
+        }
+        let path = dir.join(path.file_name().unwrap());
+        let bound = if role == Role::Starter {
+            let listener = at(&path, UnixListener::bind(&path))?;
+            at(&path, listener.set_nonblocking(true))?;
+            Some((listener, at(&path, path.symlink_metadata())?.ino()))
+        } else {
+            None
+        };
+        Ok(Self { path, bound })
+    }
+
+    fn connect(&self) -> io::Result<UnixStream> {
+        let stream = match &self.bound {
+            Some((listener, _)) => listener.accept()?.0,
+            None => {
+                let meta = self.path.symlink_metadata()?;
+                // SAFETY: geteuid has no preconditions.
+                if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(io::Error::from(ErrorKind::PermissionDenied));
+                }
+                UnixStream::connect(&self.path)?
+            }
+        };
+        // On macOS an accepted socket inherits the nonblocking listener flag.
+        stream.set_nonblocking(false)?;
+        let timeout = Some(Duration::from_secs(3));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        Ok(stream)
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if let Some((_, inode)) = &self.bound
+            && self
+                .path
+                .symlink_metadata()
+                .is_ok_and(|m| m.ino() == *inode && m.file_type().is_socket())
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Bridge<'a> {
+    ch: &'a Channel,
+    role: Role,
+    instance: [u8; 16],
+    peer: Option<[u8; 16]>,
+    push: Option<Vec<String>>,
+    session: String,
+    start: Option<Instant>,
+}
+
+pub fn run(ch: &Channel, role: Role, path: &str, prepared: &State) -> Result {
+    let _lifetime = ch.exclusive("bridge")?.ok_or("bridge already running")?;
+    let agent = agents::named(&prepared.agent)?;
+    let (push, home) = state::push_config(&agent)?;
+    if push != prepared.push || home != prepared.home {
+        return Err("push program or agent home differs from the prepared session".into());
+    }
+    let mut instance = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut instance))
+        .map_err(|e| e.to_string())?;
+    let socket = Socket::open(Path::new(path), role)?;
+    // SAFETY: only this single-threaded foreground process installs the
+    // handler. The handler performs just an atomic store.
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(sig, interrupt as *const () as libc::sighandler_t);
+        }
+    }
+    ch.update(|s| {
+        if s != prepared {
+            return Err("preparation changed or expired".into());
+        }
+        s.role = Some(role);
+        Ok(())
+    })?;
+    let mut bridge = Bridge {
+        ch,
+        role,
+        instance,
+        peer: None,
+        push,
+        session: prepared.session.clone(),
+        start: None,
+    };
+    out!("Waiting for the other owner.");
+    let result = bridge.serve(socket);
+    ch.update(|s| {
+        s.close("bridge stopped");
+        Ok(())
+    })?;
+    let s = ch.read()?;
+    if s.ended.as_deref() == Some("finished")
+        && !s.ended_here
+        && bridge.push.is_some()
+        && !bridge.push(&format!("[pair] {} ended · finished", ch.id))
+    {
+        out!("Could not queue the end notice.");
+    }
+    super::summary(&s);
+    result
+}
+
+impl Bridge<'_> {
+    fn stopped(&self) -> Result<bool> {
+        let reason = if STOP.load(Ordering::Relaxed) {
+            Some("owner stopped")
+        } else if self
+            .start
+            .is_some_and(|t| t.elapsed().as_secs() >= state::ACTIVE)
+        {
+            Some("expired")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.ch.update(|s| {
+                s.close(reason);
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+        Ok(self.ch.read()?.ended.is_some())
+    }
+
+    fn serve(&mut self, socket: Socket) -> Result {
+        while !self.stopped()? {
+            let mut stream = match socket.connect() {
+                Ok(stream) => stream,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    sleep(TICK);
+                    continue;
+                }
+                Err(e) => return Err(format!("socket: {e}")),
+            };
+            match self.exchange(&mut stream) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::TimedOut
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    self.ch.update(|s| {
+                        if s.started.is_some() && s.ended.is_none() && s.lost.is_none() {
+                            s.lost = Some(now());
+                            out!("Disconnected. Sends paused.");
+                        }
+                        Ok(())
+                    })?;
+                    sleep(TICK);
+                }
+                Err(e) => return Err(format!("bridge stopped: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn exchange(&mut self, stream: &mut (impl Read + Write)) -> io::Result<()> {
+        let invalid = || io::Error::from(ErrorKind::InvalidData);
+        send(
+            stream,
+            &Frame::Hello {
+                version: 1,
+                role: self.role,
+                instance: self.instance,
+            },
+        )?;
+        let Frame::Hello {
+            version: 1,
+            role,
+            instance,
+        } = receive(stream)?
+        else {
+            return Err(invalid());
+        };
+        if role == self.role || self.peer.is_some_and(|id| id != instance) {
+            return Err(invalid());
+        }
+        self.peer = Some(instance);
+        loop {
+            if self.stopped().map_err(io::Error::other)? {
+                let _ = send(stream, &Frame::Stop);
+                return Ok(());
+            }
+            if self.role == Role::Joiner {
+                let report = self.ch.read().map_err(io::Error::other)?.chat.report();
+                send(stream, &Frame::Report(report))?;
+            }
+            let frame = receive(stream)?;
+            if matches!(frame, Frame::Stop) {
+                self.ch
+                    .update(|s| {
+                        s.close("peer stopped");
+                        Ok(())
+                    })
+                    .map_err(io::Error::other)?;
+                return Ok(());
+            }
+            let (reply, close) = self
+                .ch
+                .update(|s| self.round(s, frame))
+                .map_err(io::Error::other)?;
+            if self.stopped().map_err(io::Error::other)? {
+                let _ = send(stream, &Frame::Stop);
+                return Ok(());
+            }
+            if let Some(reply) = reply {
+                send(stream, &Frame::Update(reply))?;
+            }
+            if self.start.is_none() {
+                self.start = Some(Instant::now());
+                out!("Connected.");
+            }
+            self.dispatch().map_err(io::Error::other)?;
+            if close {
+                self.ch
+                    .update(|s| {
+                        s.close("finished");
+                        Ok(())
+                    })
+                    .map_err(io::Error::other)?;
+                return Ok(());
+            }
+            if self.role == Role::Joiner {
+                sleep(TICK);
+            }
+        }
+    }
+
+    fn round(&self, s: &mut State, frame: Frame) -> Result<(Option<Update>, bool)> {
+        if s.ended.is_some() {
+            return Ok((None, true));
+        }
+        let extended = s.chat.extension_confirmed;
+        let rejected = s.chat.rejected;
+        let previous: Vec<_> = s.chat.log.iter().map(|e| e.handoff).collect();
+        let at_limit = s.chat.peer_stored == s.chat.limit();
+        let result = match (self.role, frame) {
+            (Role::Starter, Frame::Report(r)) => {
+                let update = s.chat.decide(r)?;
+                let close = update.closed();
+                (Some(update), close)
+            }
+            (Role::Joiner, Frame::Update(u)) => {
+                let close = u.closed();
+                s.chat.apply(u)?;
+                (None, close)
+            }
+            _ => return Err("unexpected peer record".into()),
+        };
+        if s.started.is_none() {
+            s.started = Some(now());
+            if self.role == Role::Starter {
+                s.notice(format!(
+                    "Connected. Send the first task with pair say --pair {} 'TEXT'.",
+                    self.ch.id
+                ));
+            }
+        }
+        s.lost = None;
+        if s.chat.finishing {
+            s.finish();
+        }
+        if rejected != s.chat.rejected
+            && let Some(id) = s.chat.rejected
+        {
+            s.notice(format!("Request {id} rejected at the message limit."));
+        }
+        for (i, old) in previous.into_iter().enumerate() {
+            let e = &s.chat.log[i];
+            if old != Handoff::Failed
+                && e.handoff == Handoff::Failed
+                && e.message.author == self.role
+            {
+                s.notice(format!(
+                    "Request {} stored but peer wake failed.",
+                    e.message.request.id
+                ));
+            }
+        }
+        if !at_limit && s.chat.peer_stored == s.chat.limit() && !s.chat.finishing {
+            if self.role == Role::Starter && !s.chat.extended {
+                out!(
+                    "40 messages stored. To continue, run pair more --pair {} in another owner terminal.",
+                    self.ch.id
+                );
+            } else {
+                out!("Message limit reached ({}).", s.chat.limit());
+            }
+        }
+        if !extended && s.chat.extension_confirmed {
+            s.notice("Owner approved 80 messages total.".into());
+        }
+        if s.retry_notice && !s.chat.finishing && !s.chat.busy(self.role) {
+            s.retry_notice = false;
+            if s.chat.log.len() < s.chat.limit() {
+                s.notice("Ready to send again.".into());
+            } else {
+                s.notice("Message limit reached. Ask the owner.".into());
+            }
+        }
+        Ok(result)
+    }
+
+    // Persist intent before the external side effect. A lost receipt is
+    // uncertain forever, never a reason to deliver the same push again.
+    fn dispatch(&self) -> Result {
+        if self.push.is_none() {
+            return Ok(());
+        }
+        loop {
+            let work = self.ch.update(|s| {
+                if s.ended.is_some() || STOP.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if let Some(i) = s.next_incoming() {
+                    let e = &mut s.chat.log[i];
+                    e.handoff = Handoff::Dispatching;
+                    return Ok(Some((Some(i), preview(self.ch, i, e))));
+                }
+                if !s.notices.is_empty() {
+                    return Ok(Some((None, format!("[pair] {}", s.notices.remove(0)))));
+                }
+                Ok(None)
+            })?;
+            let Some((index, text)) = work else {
+                return Ok(());
+            };
+            if self.stopped()? {
+                return Ok(());
+            }
+            let ok = self.push(&text);
+
+            self.ch.update(|s| {
+                if let Some(i) = index {
+                    s.chat.log[i].handoff = if ok { Handoff::Queued } else { Handoff::Failed };
+                }
+                s.wake_error |= !ok;
+                Ok(())
+            })?;
+            if !ok {
+                out!("Local wake failed. Check pair log --pair {}", self.ch.id);
+            }
+        }
+    }
+
+    fn push(&self, text: &str) -> bool {
+        let Some((program, args)) = self.push.as_ref().and_then(|v| v.split_first()) else {
+            return false;
+        };
+        let args = args
+            .iter()
+            .map(|a| agents::fill(a, &[("message", text), ("session", &self.session)]));
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) && !STOP.load(Ordering::Relaxed) {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+}

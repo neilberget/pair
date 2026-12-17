@@ -24,11 +24,15 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - `src/setup.rs`: `pair setup`, which edits other programs' settings
 - `src/rex.rs`: opening a pane in the Rex terminal, and finding our own
 - `src/store.rs`: the files in `~/.local/state/pair/` (layout at the top) and locks
+- `src/remote/`: same-owner Unix socket experiment. Keep its snapshot,
+  session checks and wake receipts separate from ordinary local pairs.
 - `skill/pair/SKILL.md`: what agents are told. Also compiled into the program
 - `install.sh`: template of the public installer. It refuses to run until
   `scripts/stamp-installer.sh` has filled in a version and checksums
 - `tests/cli.rs`: each test has its own home folder in `/tmp`, with stand-ins
   for `codex`, `rex`, `ps` and `lsof`. No real agent is started
+- `tests/support/remote.rs`: two temporary homes and foreground bridges.
+  Tests need permission to bind a local Unix socket and open a pseudoterminal.
 
 ## Decisions to keep
 
@@ -37,7 +41,7 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - **Never type into a terminal.** A message must not be able to answer a
   permission prompt. Trust and permission prompts are the user's to answer.
 - **The 40-message limit is the user's.** `pair more` and `pair setup` stay out of
-  the rules setup writes, and so does bare `pair`.
+  the rules setup writes, as do `pair remote` and bare `pair`.
 - **Allowed commands stay narrow.** Agents run them without asking, outside
   Codex's sandbox. So `say --file` takes only the user's own files in a temporary
   folder, and `log --pair` only pairs the session was in. A new command or option

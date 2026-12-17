@@ -14,6 +14,7 @@ macro_rules! out {
 
 mod agents;
 mod process;
+mod remote;
 mod rex;
 mod setup;
 mod store;
@@ -57,6 +58,8 @@ is typed into a terminal, so a message can never answer a permission prompt.
                          give the agents on this computer the pair skill, and let
                          them run the commands above except `more` without asking
   pair setup --undo      take back what setup added
+  pair remote --help     experimental two-home test on this computer only.
+                         Remote commands require separate approval.
 
   --pair ID    use this pair (also reads the log of one that has ended)
   --as NAME    for an agent pair does not recognise: who you are, on every command
@@ -160,6 +163,9 @@ fn place(m: &Meta, me: &Me) -> Option<usize> {
 
 /// This session's open pair, or None. A session is in one pair at a time.
 fn active(me: &Me) -> Result<Option<Pair>> {
+    if let Some(id) = remote::reserved(me)? {
+        return Err(format!("this session is reserved for {id}. Use --pair {id} on each command"));
+    }
     let mut hits: Vec<_> =
         store::open_pairs()?.into_iter().filter(|(_, m)| place(m, me).is_some()).collect();
     let exact = |m: &Meta| m.members.iter().any(|x| x.session == me.session);
@@ -227,7 +233,7 @@ fn briefing(me: &Me, m: &Meta, place: usize, partner: &str) -> String {
             }
             format!(
                 "{}\nDo this first: it is how you hear from {partner}. Messages sent while it is not running are kept.",
-                me.agent.listen(&listen, partner)
+                me.agent.listen(&listen, partner, &me.session)
             )
         }
     };
@@ -330,6 +336,9 @@ fn quote(word: &str) -> String {
 }
 
 fn join(args: Args) -> Result {
+    if args.rest.len() + usize::from(args.pair.is_some()) > 1 {
+        return Err("usage: pair join ID".into());
+    }
     let me = args.me()?;
     let _registry = store::registry_lock()?;
     let p = Pair::open(args.first().or(args.pair.as_deref()).ok_or("which pair? pair join ID")?)?;
@@ -385,7 +394,7 @@ fn say(args: Args) -> Result {
     let text = match args.first() {
         Some("--file") => {
             let path = args.rest.get(1).ok_or("which file? pair say --file PATH")?;
-            message_file(path)?
+            message_file(path, false)?
         }
         Some("-") if args.rest.len() == 1 => {
             let mut s = String::new();
@@ -448,7 +457,7 @@ fn say(args: Args) -> Result {
 
 /// Agents are allowed to run `pair say` without asking, so it should not be a way to
 /// pass on any file. This catches mistakes; it is no wall against a hostile agent. A partner shares the folder: for a file there, naming it will do.
-fn message_file(path: &str) -> Result<String> {
+fn message_file(path: &str, remote: bool) -> Result<String> {
     const LIMIT: u64 = 256 * 1024;
     let bad = |e: std::io::Error| format!("could not read {path}: {e}");
     let real = fs::canonicalize(path).map_err(bad)?;
@@ -461,10 +470,16 @@ fn message_file(path: &str) -> Result<String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let own = m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() };
     if !own || !store::temp_folders().iter().any(|dir| real.starts_with(dir)) {
+        if remote {
+            return Err("--file needs your own regular file in a temporary folder such as /tmp".into());
+        }
         return Err(format!(
             "--file only sends a message you wrote to a temporary folder such as /tmp, and {path} is not one. \
              If your partner should read that file, send its path"
         ));
+    }
+    if remote && m.len() > remote::MAX_TEXT as u64 {
+        return Err("remote message exceeds 8 KiB. Send a shorter excerpt".into());
     }
     if m.len() > LIMIT {
         return Err(format!("{path} is too long for a message. Send its path instead"));
@@ -658,12 +673,21 @@ fn run(args: Vec<String>) -> Result {
     match args.first().map(String::as_str) {
         Some("start") => start(text(rest)?),
         Some("join") => join(options(rest)?),
-        Some("say") => say(text(rest)?),
-        Some("listen") => listen(options(rest)?),
-        Some("log") => log(options(rest)?),
-        Some("status") => status(options(rest)?),
-        Some("more") => more(options(rest)?),
-        Some("end") => end(options(rest)?),
+        Some("remote") => remote::run(rest),
+        Some(verb @ ("say" | "listen" | "log" | "status" | "more" | "end")) => {
+            let args = Args::new(rest, verb == "say")?;
+            if args.pair.as_deref().is_some_and(remote::is_id) {
+                return remote::command(verb, args);
+            }
+            match verb {
+                "say" => say(args),
+                "listen" => listen(args),
+                "log" => log(args),
+                "status" => status(args),
+                "more" => more(args),
+                _ => end(args),
+            }
+        }
         Some("agents") => list_agents(),
         Some("setup") => setup::run(options(rest)?),
         Some("-V" | "--version") => {
