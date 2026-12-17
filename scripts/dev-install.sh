@@ -6,7 +6,8 @@ set -eu
 cd "$(dirname "$0")/.."
 dest=${1:-$HOME/bin}
 
-cargo build --release --locked
+# Leave the preview relay in target/release. Only pair goes on PATH.
+cargo build --release --locked --workspace
 mkdir -p "$dest"
 # Copy beside the old one, then rename: a `pair listen` that is running keeps
 # its own copy, and an old symlink is replaced rather than written through.

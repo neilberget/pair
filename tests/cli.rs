@@ -680,6 +680,29 @@ const CLAUDE_SETTINGS: &str = ".claude/settings.json";
 const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 
 #[test]
+fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
+    let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+    assert_eq!(w.setup(&[]).code, 0);
+    for root in [".agents", ".claude"] {
+        let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
+        for snippet in ["command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+            assert!(skill.contains(snippet), "{root}: missing {snippet}");
+        }
+    }
+    let codex = w.read(".codex/rules/pair.rules");
+    assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
+    for verb in ["say", "listen", "log", "status", "end"] {
+        assert!(codex.contains(&format!("pattern=[\"pair\", \"{verb}\"]")));
+        assert!(w.read(AGY_SETTINGS).contains(&format!("command(pair {verb})")));
+        for file in [CLAUDE_SETTINGS, ".grok/config.toml"] {
+            assert!(w.read(file).contains(&format!("Bash(pair {verb} *)")));
+        }
+    }
+    let out = w.ok(GROK, &["remote", "prepare"]);
+    assert!(out.contains("GROK_SESSION_ID=grok-1 pair listen --pair r"));
+}
+
+#[test]
 fn setup_shows_then_adds_then_takes_back() {
     let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
     let claude = "{\n    \"model\": \"x\",\n    \"permissions\": {\n        \"deny\": [\n            \"Read(.env)\"\n        ],\n        \"allow\": [\n            \"Bash(ls *)\"\n        ]\n    },\n    \"a\": 1.50\n}";

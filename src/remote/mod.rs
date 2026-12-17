@@ -20,6 +20,8 @@ use std::{
 
 const HELP: &str = "\
 Developer preview. Use two trusted sessions on computers you control.
+Use the same revision as pair on PATH in owner and agent shells. See the
+README for the developer install, skill and permission checks.
   pair remote prepare                  reserve this exact agent for ten minutes
   pair remote start ID --socket PATH   inspect the starter in an owner terminal
   pair remote join ID --socket PATH    inspect the joiner in an owner terminal
@@ -186,7 +188,7 @@ fn prepare() -> Result {
         me.agent.name
     );
     out!(
-        "Use the same command and home throughout, replacing 'pair' below if you used a different path."
+        "Check that pair on PATH is this build before using the commands below. Keep the same build and home throughout."
     );
     out!(
         "Give the owner {id}. Only the owner runs remote start or remote join. Preparation expires in ten minutes."

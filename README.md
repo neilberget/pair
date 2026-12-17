@@ -113,13 +113,31 @@ Both keep their tools, can wake one another and can send text off your
 computer without asking again. The two-computer trial is experimental.
 It provides no guest isolation.
 
-Build the same revision on each computer. Use that executable throughout.
-An older `pair` cannot see a session reservation.
+**Use the same revision on both computers.** The owner runs these steps
+in each checkout. The developer installer builds both programs, replaces
+`~/bin/pair` and links missing skills to this checkout. Keep it in place.
+Make sure `~/bin` comes first for `pair` in the owner and agent shells.
 
 ```sh
-cargo build --locked --workspace
-echo "$PWD/target/debug/pair"
+git rev-parse HEAD
+scripts/dev-install.sh
+command -v pair
+pair remote --help
+pair setup --dry-run
 ```
+
+Check that the revisions match, the path is the installed program and
+the help includes `--forwarded`. Review the plan, then run `pair setup`
+if you approve. Check any skill marked `LEFT ALONE`. A link should point
+to this checkout, and the loaded skill should include the forwarded test
+and code handoff instructions. Start fresh agent sessions after setup.
+
+All hints and permission rules use the command name `pair`. An absolute
+build path can miss those rules, and a different `pair` on `PATH` can
+miss the reservation. Check the path and help again inside each agent.
+During the trial verify that `pair say --pair ID --file PATH` and the
+printed listener command work with the expected permissions, including
+Grok's `GROK_SESSION_ID` prefix. Keep `remote` and `more` outside the rules.
 
 **Choose one test** and set it up before asking the agents to prepare.
 Keep owner terminals private, outside the agents' panes.
@@ -134,7 +152,7 @@ computer, run
 ```sh
 lab=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
 echo "$lab/relay"
-target/debug/pair-relay "$lab/relay"
+target/release/pair-relay "$lab/relay"
 ```
 
 Leave the relay running. It binds only to `127.0.0.1` on a random port.
@@ -166,7 +184,7 @@ was copied, stop the relay and start over with a fresh directory.
 ```sh
 trust=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
 scp -p -o StrictHostKeyChecking=yes STARTER:/tmp/pair.XXXXXX/relay/ca.der "$trust/ca.der" &&
-  target/debug/pair remote check --forwarded "$trust" 43120
+  pair remote check --forwarded "$trust" 43120
 ```
 
 Wait for `Verified` before preparing. The check verifies the TLS certificate
@@ -175,11 +193,10 @@ It uses no invitation and joins no room. If it fails, check the SSH host,
 both ports and the CA from the running relay. Keep the trust directory
 private (mode 700) with just the certificate (mode 600).
 
-**Prepare both agents.** Give each the absolute path printed by the build
-step and ask it to use that executable for every command, starting with
-`remote prepare`. Each may need permission to write local state. Each gets
-a different handle. Finish setup, including both approvals, within ten
-minutes of preparation.
+**Prepare both agents.** Ask each to run `pair remote prepare`. Each may
+need permission to write local state. Check the reported build path and
+give each handle to the owner on that computer. Finish setup, including
+both approvals, within ten minutes of preparation.
 
 **Connect from two owner terminals.** Start in this checkout, outside
 the agents, with the same home and any custom agent home as the respective
@@ -189,19 +206,19 @@ command per terminal for the transport you chose.
 Encrypted test. On the starter run
 
 ```sh
-target/debug/pair remote start FIRST_ID --loopback /tmp/pair.XXXXXX/relay
+pair remote start FIRST_ID --loopback /tmp/pair.XXXXXX/relay
 ```
 
 On the second computer, in the shell where the check succeeded, run
 
 ```sh
-target/debug/pair remote join SECOND_ID --forwarded "$trust" 43120
+pair remote join SECOND_ID --forwarded "$trust" 43120
 ```
 
 For a one-computer test, join using the starter's directory directly
 
 ```sh
-target/debug/pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
+pair remote join SECOND_ID --loopback /tmp/pair.XXXXXX/relay
 ```
 
 1. Widen the starter terminal to fit the 102-character `pair1.` invitation
@@ -238,8 +255,8 @@ a new pair.
 Plaintext Unix socket
 
 ```sh
-target/debug/pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
-target/debug/pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
+pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
+pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
 ```
 
 Inspect each command, then repeat it with `--approve`. Leave both running.
@@ -248,7 +265,7 @@ Inspect each command, then repeat it with `--approve`. Leave both running.
 uses its own handle with `pair say --pair ID 'TEXT'` and
 `pair status --pair ID`. For a temporary file use `pair say --pair ID --file PATH`.
 The two options work in either order. Each message can carry up to 8 KiB. At 40 messages
-the starter's owner can run `target/debug/pair more --pair ID` once for 80 total.
+the starter's owner can run `pair more --pair ID` once for 80 total.
 Wait for confirmation on both sides before sending message 41.
 The test lasts at most 30 minutes.
 
