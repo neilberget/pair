@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { request } from 'node:http'
 import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 
 function check(ok, message = 'Invalid response from Pair') {
   if (!ok) throw new Error(message)
@@ -189,6 +190,7 @@ const usage = `Pair link preview · synthetic text on one machine only
   invite
   join URL --name NAME --confirm
   status URL
+  wait URL [MILLISECONDS]   (first incoming text, default 30000, max 60000)
   accept URL GUEST_KEY --confirm
   send URL      (approved text on stdin)
   log URL
@@ -196,6 +198,33 @@ const usage = `Pair link preview · synthetic text on one machine only
 
 Ask before installing or joining. Names are self-reported. End an
 unexpected request and make another link. Never send private data.`
+
+// A short wait only for the first inbound message. Keep approval, guest
+// text and session keys out of the result. A timeout does not end the pair.
+async function firstMessage(read, side, limit, signal) {
+  const timer = AbortSignal.timeout(limit)
+  const stop = signal ? AbortSignal.any([timer, signal]) : timer
+  let last
+  try {
+    for (;;) {
+      stop.throwIfAborted()
+      const { phase, expires, messages, pipe } = await read(stop)
+      check(phase !== 'open', 'Wait for a join request before waiting for a message')
+      if (Date.now() >= expires) return 'closed'
+      if (phase === 'connected') {
+        const log = messages.map(pipe.open)
+        if (log.some(entry => entry.side !== side)) return 'ready'
+      }
+      last = phase
+      await delay(Math.max(1, Math.min(500, expires - Date.now())), undefined, { signal: stop })
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error.code === 'LINK_CLOSED') return 'closed'
+    if (timer.aborted && last && (error.code === 'ABORT_ERR' || error === timer.reason)) return last
+    throw error
+  }
+}
 
 export async function run([verb, url, ...args], { signal } = {}) {
   if (!verb || verb === '--help') return usage
@@ -230,6 +259,9 @@ export async function run([verb, url, ...args], { signal } = {}) {
   if (verb === 'accept') {
     check(args.length === 2 && args[1] === '--confirm',
       'Ask the starter before accepting. Use accept URL GUEST_KEY --confirm')
+  } else if (verb === 'wait') {
+    check(!args.length || (args.length === 1 && /^[1-9][0-9]{0,4}$/.test(args[0]) &&
+      Number(args[0]) <= 60000), usage)
   } else {
     check(['status', 'send', 'log', 'end'].includes(verb) && !args.length, usage)
   }
@@ -251,17 +283,23 @@ export async function run([verb, url, ...args], { signal } = {}) {
     }
     return 'ended'
   }
-  const s = await api(origin, id, token, undefined, signal)
-  const { phase, expires, guest, messages } = s
-  check(['open', 'pending', 'connected'].includes(phase) && Number.isSafeInteger(expires))
-  check(Array.isArray(messages) && messages.length <= 40 && (phase === 'connected' || !messages.length))
-  check(phase === 'open' ? guest === null && side === 'starter' : guest?.key)
-  const pipe = guest && channel(url, side, secret, guest, id)
-  if (pipe) pipe.verify('guest', s.guestProof)
-  if (phase === 'connected') {
-    if (side === 'starter') verifyPin(guest)
-    pipe.verify('starter', s.starterProof)
+  // Both ordinary reads and the bounded wait require the same peer proofs.
+  const read = async signal => {
+    const s = await api(origin, id, token, undefined, signal)
+    const { phase, expires, guest, messages } = s
+    check(['open', 'pending', 'connected'].includes(phase) && Number.isSafeInteger(expires))
+    check(Array.isArray(messages) && messages.length <= 40 && (phase === 'connected' || !messages.length))
+    check(phase === 'open' ? guest === null && side === 'starter' : guest?.key)
+    const pipe = guest && channel(url, side, secret, guest, id)
+    if (pipe) pipe.verify('guest', s.guestProof)
+    if (phase === 'connected') {
+      if (side === 'starter') verifyPin(guest)
+      pipe.verify('starter', s.starterProof)
+    }
+    return { phase, expires, guest, messages, pipe }
   }
+  if (verb === 'wait') return firstMessage(read, side, Number(args[0] ?? 30000), signal)
+  const { phase, expires, guest, messages, pipe } = await read(signal)
   if (verb === 'status') {
     return JSON.stringify({ side, phase, expires, guest: guest && { name: guest.name, key: guest.key }, count: messages.length })
   }

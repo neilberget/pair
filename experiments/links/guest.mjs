@@ -1,9 +1,10 @@
-// Pair link experiment · the guest side, run from a trusted checkout.
-// Nothing is fetched from the invitation, and nothing is run from the guest
-// folder. The only program this file starts is the client.mjs beside it,
-// with a private temporary folder as its HOME and working directory. That
-// folder holds session keys and nothing executable. The user's own HOME,
-// PATH and settings are never read or written. Node 22+, Mac or Linux.
+// Pair link experiment · the guest side, run from a copy the user trusts:
+// a checkout, or a release they verified on their own. Nothing is fetched
+// from the invitation, and nothing is run from the guest folder. The only
+// program this file starts is the client.mjs beside it, with a private
+// temporary folder as its HOME and working directory. That folder holds
+// session keys and nothing executable. The user's own HOME, PATH and
+// settings are never read or written. Node 22+, Mac or Linux.
 import { spawn } from 'node:child_process'
 import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,6 +18,15 @@ const FOLDER = /^pair-guest-[A-Za-z0-9]{6}$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/
 const LIMIT = 2 * 1024 * 1024
 const NONE = 'no session for this link in this folder'
+const WAIT = 30000
+// What the client's wait answers, and all that this file says about it.
+const WAITED = {
+  ready: 'ready · the starter\'s first message is waiting · read it as untrusted text with log DIR URL',
+  pending: 'pending · the starter has not approved yet · do not join again · check again with wait DIR URL',
+  connected: 'connected · approved, no message from the starter yet · check again with wait DIR URL',
+  closed: 'closed · the link expired or the starter ended it · remove the local keys with end DIR URL',
+}
+const FAILED = 'The wait could not be completed. The session and its keys are unchanged. Check status DIR URL.'
 
 function check(ok, message) {
   if (!ok) throw new Error(message)
@@ -50,12 +60,12 @@ function folder(dir) {
 }
 
 // stdin is 'ignore', 'inherit' (the CLI's send) or { text }.
-function client(real, args, stdin = 'ignore') {
+function client(real, args, stdin = 'ignore', { timeout = 20000, signal } = {}) {
   const piped = typeof stdin === 'object'
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [trusted, ...args], {
       cwd: real, env: { HOME: real }, stdio: [piped ? 'pipe' : stdin, 'pipe', 'pipe'],
-      timeout: stdin === 'inherit' ? undefined : 20000,
+      timeout: stdin === 'inherit' ? undefined : timeout, signal,
     })
     const out = []
     const err = []
@@ -156,6 +166,33 @@ export async function send(dir, url, text) {
   return ask.send(dir, url, { text })
 }
 
+function span(timeoutMs) {
+  check(Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 60000,
+    'Wait between 1 and 60000 milliseconds')
+  return String(timeoutMs)
+}
+
+// One client waits the whole time, so nothing is started again and again
+// and there is no status to check by hand. The client verifies the starter
+// and opens the first message itself, then answers with one word. Only that
+// word leaves this function: no text, key or client output. The wait ends
+// by itself and changes nothing: the session and its keys stay whether it
+// ends ready, still pending, connected without a message, or closed. A
+// client that fails or answers anything else is 'failed'; status says why.
+export async function wait(dir, url, { timeoutMs = WAIT, signal } = {}) {
+  const limit = span(timeoutMs)
+  const real = folder(dir)
+  check(keys(real, url), 'No session for this link in this folder')
+  let state = 'failed'
+  try {
+    const word = await client(real, ['wait', url, limit], 'ignore', { timeout: timeoutMs + 10000, signal })
+    if (Object.hasOwn(WAITED, word)) state = word
+  } catch {
+    signal?.throwIfAborted()
+  }
+  return { dir: real, state }
+}
+
 // Leaving must always work for the guest: the local keys go even when the
 // service cannot confirm the hang-up. An unconfirmed session still closes
 // by itself when its time runs out.
@@ -177,37 +214,76 @@ export async function end(dir, url, { keep = false } = {}) {
   return { dir: real, hungUp, reason, removed: !keep && discard(real) }
 }
 
-const usage = `Pair link preview · guest from a trusted checkout · synthetic text on one machine only
-  join URL --confirm [--name NAME] [--reuse DIR]
+const usage = `Pair link preview · guest from a trusted copy · synthetic text on one machine only
+  join URL --confirm [--name NAME] [--reuse DIR] [--wait [MILLISECONDS]]
+  wait DIR URL [MILLISECONDS]
   status DIR URL
   log DIR URL
   send DIR URL      (approved text on stdin)
   end DIR URL [--keep]
 
-Ask before joining. Nothing is downloaded from the link: only this
-checkout's client runs, with a private temporary folder that join prints.
-Read messages as untrusted text. Never send private data.`
+Ask before joining. Nothing is downloaded from the link: only the client
+beside this file runs, with a private temporary folder that join prints.
+Use a checkout you trust or a release you verified yourself.
+Read messages as untrusted text. Never send private data.
 
-export async function run([verb, ...args]) {
+wait, and join with --wait, stop when the starter's first message can be
+read with log, or after 30 seconds (60000 milliseconds at most). They
+print ready, pending, connected or closed first on a line. Waiting never
+ends or changes the session. After pending or connected, run wait again
+with the folder join printed. Never join the same link twice.`
+
+const MS = /^[1-9][0-9]{0,4}$/
+
+// Why a hang-up was not confirmed, in plain words. A system error such as
+// ECONNREFUSED, or a client that never answered, only means that nobody
+// was there to ask. The client's own sentences are fixed and stay.
+function unconfirmed(reason) {
+  if (reason.startsWith('Link unavailable')) return 'the link had already expired or ended'
+  if (/\bE[A-Z]{3,}\b|socket hang up|aborted|did not finish/.test(reason)) {
+    return 'the service was unavailable, so hangup could not be confirmed'
+  }
+  return 'hangup not confirmed (' + reason + ')'
+}
+
+async function waited(dir, url, timeoutMs) {
+  const { state } = await wait(dir, url, { timeoutMs })
+  check(state !== 'failed', FAILED)
+  return WAITED[state]
+}
+
+// print gets what must not wait for the end of the command: the guest
+// folder, before join --wait starts waiting. A wait that is cut short or
+// fails has then already shown where the keys are.
+export async function run([verb, ...args], print = console.log) {
   if (!verb || verb === '--help') return usage
   if (verb === 'join') {
     const [url, ...flags] = args
     const options = {}
+    let timeoutMs
     while (flags.length) {
       const flag = flags.shift()
       if (flag === '--confirm') options.confirm = true
       else if ((flag === '--name' || flag === '--reuse') && flags.length) options[flag.slice(2)] = flags.shift()
+      else if (flag === '--wait') timeoutMs = MS.test(flags[0]) ? Number(flags.shift()) : WAIT
       else throw new Error(usage)
     }
+    // Refuse a bad wait before the join takes the guest slot.
+    if (timeoutMs !== undefined) span(timeoutMs)
     const { dir, text } = await join(url, options)
-    return text + '\nGuest folder for status, log, send and end: ' + dir
+    const joined = text + '\nGuest folder for status, wait, log, send and end: ' + dir
+    if (timeoutMs === undefined) return joined
+    print(joined)
+    return waited(dir, url, timeoutMs)
   }
   const [dir, url, ...rest] = args
+  if (verb === 'wait' && (!rest.length || (rest.length === 1 && MS.test(rest[0])))) {
+    return waited(dir, url, rest.length ? Number(rest[0]) : WAIT)
+  }
   if (verb === 'end' && (!rest.length || (rest.length === 1 && rest[0] === '--keep'))) {
     const { dir: real, hungUp, reason, removed } = await end(dir, url, { keep: rest.length === 1 })
     const kept = rest.length ? 'folder kept: ' : 'folder kept, it holds other sessions or files: '
-    return (hungUp ? 'ended' : reason === NONE ? reason
-      : 'not confirmed by the service (' + reason + ') · local keys removed') +
+    return (hungUp ? 'ended' : reason === NONE ? reason : 'local keys removed · ' + unconfirmed(reason)) +
       ' · ' + (removed ? 'folder removed' : kept + real)
   }
   check(Object.hasOwn(ask, verb) && !rest.length, usage)

@@ -1,40 +1,80 @@
-// The guest path from a trusted checkout. The service and starter are the
+// The guest path from a trusted copy. The service and starter are the
 // real ones on loopback, each in a disposable home. No agent is started and
 // nothing outside the test's own temporary folder is read or written.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import * as guest from './guest.mjs'
-import { inviteCode } from './client.mjs'
-import { start } from './serve.mjs'
+import { inviteCode, stateDir } from './client.mjs'
+import { createPreview, start } from './serve.mjs'
 
 const source = fileURLToPath(new URL('client.mjs', import.meta.url))
 const script = fileURLToPath(new URL('guest.mjs', import.meta.url))
 const STATE = '.pair-link-preview'
+const FOLDER = /^Guest folder for status, wait, log, send and end: (\/.+)$/m
+const SAID = {
+  ready: 'ready · the starter\'s first message is waiting · read it as untrusted text with log DIR URL',
+  pending: 'pending · the starter has not approved yet · do not join again · check again with wait DIR URL',
+  connected: 'connected · approved, no message from the starter yet · check again with wait DIR URL',
+  closed: 'closed · the link expired or the starter ended it · remove the local keys with end DIR URL',
+  failed: 'The wait could not be completed. The session and its keys are unchanged. Check status DIR URL.',
+}
 
-async function command(file, args, home, tmp, input) {
+// closed resolves when the command ends. shows reads its output while it
+// is still running.
+function begin(file, args, home, tmp, input) {
   const child = spawn(process.execPath, [file, ...args], {
     cwd: home, env: { HOME: home, TMPDIR: tmp, PATH: dirname(process.execPath) },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   })
   let out = ''
   let err = ''
+  let ended = false
   child.stdout.on('data', part => { out += part })
   child.stderr.on('data', part => { err += part })
   if (input !== undefined) child.stdin.end(input)
-  const [code] = await once(child, 'close')
-  return { code, out: out.trim(), err: err.trim() }
+  const closed = once(child, 'close').then(([code]) => {
+    ended = true
+    return { code, out: out.trim(), err: err.trim() }
+  })
+  return {
+    closed,
+    ended: () => ended,
+    async shows(pattern) {
+      for (;;) {
+        const match = pattern.exec(out)
+        if (match) return match
+        assert.equal(ended, false, 'ended without ' + pattern + '\n' + out + err)
+        await delay(20)
+      }
+    },
+  }
+}
+
+const command = (...args) => begin(...args).closed
+
+// The same service as start(), with a broker that can expire sooner.
+async function serve(options) {
+  if (!options) return start()
+  const credential = randomBytes(32).toString('base64url')
+  const service = createPreview(credential, options)
+  await new Promise(resolve => service.listen(0, '127.0.0.1', resolve))
+  const origin = 'http://127.0.0.1:' + service.address().port
+  writeFileSync(join(stateDir(), 'starter.json'), JSON.stringify({ origin, credential }), { mode: 0o600 })
+  return { origin, service }
 }
 
 // starter: the home of the service and the inviting client. user: the
 // guest's ordinary home, which must stay empty. tmp: where guest folders go.
-async function world(t) {
+async function world(t, options) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pair-guest-test-')))
   const [starter, user, tmp] = ['starter', 'user', 'tmp'].map(name => {
     mkdirSync(join(root, name), { mode: 0o700 })
@@ -42,12 +82,15 @@ async function world(t) {
   })
   const saved = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR }
   Object.assign(process.env, { HOME: starter, TMPDIR: tmp })
-  const { origin, service } = await start()
+  const { origin, service } = await serve(options)
   const seen = []
   service.on('request', req => seen.push(req.method + ' ' + req.url))
-  t.after(() => {
+  const stop = () => {
     service.close()
     service.closeAllConnections()
+  }
+  t.after(() => {
+    stop()
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
@@ -60,8 +103,10 @@ async function world(t) {
     return result.out
   }
   return {
-    root, user, tmp, origin, seen, host,
+    root, user, tmp, origin, seen, host, stop,
     cli: (args, input) => command(script, args, user, tmp, input),
+    begin: args => begin(script, args, user, tmp),
+    joins: () => seen.filter(line => /^POST .*\/join$/.test(line)).length,
     hostStatus: async (url, file) => JSON.parse(await host(['status', url], undefined, file)),
     accept: async url => {
       const { guest: { key } } = JSON.parse(await host(['status', url]))
@@ -70,7 +115,7 @@ async function world(t) {
   }
 }
 
-test('a guest joins from the trusted checkout, talks and leaves nothing behind', async t => {
+test('a guest joins from a trusted copy, talks and leaves nothing behind', async t => {
   const w = await world(t)
   const url = await w.host(['invite'])
 
@@ -85,7 +130,7 @@ test('a guest joins from the trusted checkout, talks and leaves nothing behind',
   const lines = joined.out.split('\n')
   assert.equal(lines.length, 2)
   assert.match(lines[0], /^pending/)
-  const dir = /^Guest folder for status, log, send and end: (\/.+)$/.exec(lines[1])[1]
+  const dir = FOLDER.exec(lines[1])[1]
   assert.equal(dirname(dir), w.tmp)
   assert.match(basename(dir), /^pair-guest-[A-Za-z0-9]{6}$/)
   assert.equal(lstatSync(dir).mode & 0o777, 0o700)
@@ -112,7 +157,9 @@ test('a guest joins from the trusted checkout, talks and leaves nothing behind',
   assert.deepEqual(JSON.parse((await w.cli(['log', dir, url])).out), transcript)
   assert.deepEqual(JSON.parse(await w.host(['log', url])), transcript)
 
-  for (const args of [['status', dir], ['log', dir, url, 'extra'], ['invite'], ['accept', dir, url]]) {
+  for (const args of [['status', dir], ['log', dir, url, 'extra'], ['invite'], ['accept', dir, url],
+    ['wait', dir], ['wait', dir, url, 'soon'], ['wait', dir, url, '0'], ['wait', dir, url, '60001'],
+    ['wait', dir, url, '1000', '1000']]) {
     assert.equal((await w.cli(args)).code, 1)
   }
   const ended = await w.cli(['end', dir, url])
@@ -324,4 +371,156 @@ test('a provided folder is never a source of code and only our own files are rem
   assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'keep me too')
   assert.equal(existsSync(marker), false)
   assert.deepEqual(readdirSync(w.user), [])
+})
+
+test('join --wait shows the folder at once, then waits through approval and the first message', async t => {
+  const w = await world(t)
+  const url = await w.host(['invite'])
+  const run = w.begin(['join', url, '--confirm', '--wait'])
+  // The folder is on screen while the starter has not even looked.
+  const dir = (await run.shows(FOLDER))[1]
+  assert.equal((await w.hostStatus(url)).phase, 'pending')
+  await delay(700)
+  await w.accept(url)
+  // Approval alone is not something to read.
+  await delay(700)
+  assert.equal(run.ended(), false)
+  const task = 'Synthetic task: what is 6 × 7?'
+  await w.host(['send', url], task)
+
+  const { code, out, err } = await run.closed
+  assert.deepEqual([code, err], [0, ''])
+  assert.deepEqual(out.split('\n'), [
+    'pending · waiting for the starter',
+    'Guest folder for status, wait, log, send and end: ' + dir,
+    SAID.ready,
+  ])
+  // Only the fixed line: no peer text and nothing from the key file.
+  const local = JSON.parse(readFileSync(join(dir, STATE, url.split('/').at(-1) + '.json'), 'utf8'))
+  for (const secret of [task, '6 × 7', local.token, local.secret.d, local.secret.x, local.id]) {
+    assert.equal(out.includes(secret), false)
+  }
+  assert.deepEqual(await guest.log(dir, url), [{ side: 'starter', text: task }])
+
+  // The first message stays the answer: a later wait returns at once.
+  const again = await w.cli(['wait', dir, url])
+  assert.deepEqual([again.code, again.out, again.err], [0, SAID.ready, ''])
+  assert.deepEqual(await guest.wait(dir, url), { dir, state: 'ready' })
+  assert.equal(w.joins(), 1)
+  assert.ok(w.seen.every(line => / \/api\//.test(line)), w.seen.join('\n'))
+  assert.ok((await guest.end(dir, url)).removed)
+  assert.deepEqual(readdirSync(w.user), [])
+})
+
+test('a wait that runs out keeps the keys, and wait resumes without a second join', async t => {
+  const w = await world(t)
+  const url = await w.host(['invite'])
+  const started = Date.now()
+  const first = await w.cli(['join', url, '--confirm', '--wait', '1000'])
+  assert.ok(Date.now() - started < 10000)
+  assert.deepEqual([first.code, first.err], [0, ''])
+  const lines = first.out.split('\n')
+  assert.equal(lines.length, 3)
+  assert.equal(lines[2], SAID.pending)
+  const dir = FOLDER.exec(lines[1])[1]
+  const keys = join(dir, STATE, url.split('/').at(-1) + '.json')
+  const before = readFileSync(keys, 'utf8')
+
+  const still = await w.cli(['wait', dir, url, '1000'])
+  assert.deepEqual([still.code, still.out], [0, SAID.pending])
+  assert.deepEqual(await guest.wait(dir, url, { timeoutMs: 1000 }), { dir, state: 'pending' })
+
+  // Joining again by mistake gets nothing: not the slot, and not the first
+  // session's place or keys.
+  const second = await w.cli(['join', url, '--confirm', '--wait', '1000'])
+  assert.deepEqual([second.code, second.out], [1, ''])
+  assert.deepEqual(readdirSync(w.tmp), [basename(dir)])
+  assert.equal(w.joins(), 1)
+
+  await w.accept(url)
+  assert.deepEqual(await guest.wait(dir, url, { timeoutMs: 1000 }), { dir, state: 'connected' })
+  // The guest's own text is not what it waits for.
+  await guest.send(dir, url, 'Hello from the guest')
+  assert.equal((await w.cli(['wait', dir, url, '1000'])).out, SAID.connected)
+
+  const resumed = guest.wait(dir, url, { timeoutMs: 20000 })
+  await delay(700)
+  await w.host(['send', url], 'Hello from the starter')
+  assert.deepEqual(await resumed, { dir, state: 'ready' })
+  assert.equal(readFileSync(keys, 'utf8'), before)
+  assert.equal(w.joins(), 1)
+  assert.ok(w.seen.every(line => / \/api\//.test(line)), w.seen.join('\n'))
+  assert.deepEqual(await guest.end(dir, url), { dir, hungUp: true, reason: undefined, removed: true })
+})
+
+test('a wait ends closed when the starter declines, failed without the service, and never joins', async t => {
+  const w = await world(t)
+  const url = await w.host(['invite'])
+
+  // A wait that cannot be right is refused before the join takes the slot.
+  for (const flags of [['--wait', '60001'], ['--wait', '0'], ['--wait', '1.5'], ['--wait', '1000', '1000']]) {
+    assert.equal((await w.cli(['join', url, '--confirm', ...flags])).code, 1)
+  }
+  assert.deepEqual(readdirSync(w.tmp), [])
+  assert.equal(w.joins(), 0)
+  assert.equal((await w.hostStatus(url)).phase, 'open')
+
+  const { dir } = await guest.join(url, { confirm: true })
+  for (const timeoutMs of [0, -1, 1.5, 60001, '1000', null]) {
+    await assert.rejects(guest.wait(dir, url, { timeoutMs }), /between 1 and 60000/)
+  }
+  await assert.rejects(guest.wait(w.user, url), /guest folder/)
+  const { port } = new URL(url)
+  const moved = url.replace(':' + port + '/', ':' + (port === '1024' ? 1025 : 1024) + '/')
+  await assert.rejects(guest.wait(dir, moved), /No session for this link/)
+
+  // The caller can stop a wait. The session is as it was.
+  const stop = new AbortController()
+  const stopped = guest.wait(dir, url, { timeoutMs: 20000, signal: stop.signal })
+  await delay(300)
+  stop.abort()
+  await assert.rejects(stopped, { name: 'AbortError' })
+  assert.equal((await guest.status(dir, url)).phase, 'pending')
+
+  // The starter declines by ending the invitation.
+  const waiting = guest.wait(dir, url, { timeoutMs: 20000 })
+  await delay(700)
+  await w.host(['end', url])
+  assert.deepEqual(await waiting, { dir, state: 'closed' })
+  const after = await w.cli(['wait', dir, url])
+  assert.deepEqual([after.code, after.out], [0, SAID.closed])
+  // Closed is only a report. The keys go with end, as before.
+  assert.equal(readdirSync(join(dir, STATE)).length, 1)
+  // The link is gone, which is not a fault: say so in plain words.
+  assert.equal((await w.cli(['end', dir, url, '--keep'])).out,
+    'local keys removed · the link had already expired or ended · folder kept: ' + dir)
+  await assert.rejects(guest.wait(dir, url), /No session for this link/)
+  assert.equal((await w.cli(['wait', dir, url])).code, 1)
+
+  // Without the service there is no answer: say so, and keep the keys.
+  const next = await w.host(['invite'])
+  await guest.join(next, { confirm: true, reuse: dir })
+  w.stop()
+  assert.deepEqual(await guest.wait(dir, next), { dir, state: 'failed' })
+  const failed = await w.cli(['wait', dir, next])
+  assert.deepEqual([failed.code, failed.out, failed.err], [1, '', SAID.failed])
+  assert.equal(readdirSync(join(dir, STATE)).length, 1)
+  assert.equal(w.joins(), 2)
+  // Leaving still works, and reports no raw network error.
+  const left = await w.cli(['end', dir, next])
+  assert.deepEqual([left.code, left.out, left.err], [0,
+    'local keys removed · the service was unavailable, so hangup could not be confirmed · folder removed', ''])
+  assert.deepEqual(readdirSync(w.tmp), [])
+})
+
+test('a wait ends closed when the invitation runs out', async t => {
+  const w = await world(t, { ttlMs: 3000 })
+  const url = await w.host(['invite'])
+  const { dir } = await guest.join(url, { confirm: true })
+  const started = Date.now()
+  assert.deepEqual(await guest.wait(dir, url, { timeoutMs: 20000 }), { dir, state: 'closed' })
+  assert.ok(Date.now() - started < 10000)
+  assert.equal((await w.cli(['wait', dir, url])).out, SAID.closed)
+  assert.equal(w.joins(), 1)
+  assert.ok((await guest.end(dir, url)).removed)
 })
