@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
+use std::time::Duration;
 
 struct World {
     home: PathBuf,
@@ -526,7 +527,7 @@ fn a_pair_from_an_older_layout_is_refused_not_lost() {
     assert!(old.contains(",\n  \"format\": 1"), "{old}");
     fs::write(&meta, old.replace(",\n  \"format\": 1", "")).unwrap();
     let refused = format!(
-        "pair {id} was started by an older version of pair, and this one cannot carry its messages. \
+        "pair {id} was started or joined by an older version of pair, and this one cannot carry its messages. \
          Run `pair end`, then start a new pair"
     );
     w.fails(CLAUDE, &["say", "hi"], &refused);
@@ -535,6 +536,31 @@ fn a_pair_from_an_older_layout_is_refused_not_lost() {
     assert!(w.ok(CLAUDE, &["status"]).starts_with(&format!("pair {id} in ")));
     w.ok(CLAUDE, &["end"]);
     w.pair(CLAUDE, GROK);
+}
+
+#[test]
+fn a_listener_stops_when_an_older_version_joins() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, GROK);
+    let listener = w
+        .command(CLAUDE, &["listen", "--timeout", "10"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let dir = w.state().join(&id);
+    while !dir.join("cursor-1").exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    // An older version writes the meta back without the `format` it does not know.
+    let meta = fs::read_to_string(dir.join("meta.json")).unwrap();
+    assert!(meta.contains(",\n  \"format\": 1"), "{meta}");
+    fs::write(dir.join("meta.tmp"), meta.replace(",\n  \"format\": 1", "")).unwrap();
+    fs::rename(dir.join("meta.tmp"), dir.join("meta.json")).unwrap();
+    let o = listener.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), "[pair] Grok joined the pair and is ready.\n");
+    assert!(String::from_utf8(o.stderr).unwrap().contains("older version of pair"));
 }
 
 #[test]
