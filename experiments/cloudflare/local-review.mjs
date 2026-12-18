@@ -1,87 +1,82 @@
-// Scripted owner decisions, two disposable native clients and local workerd.
-// Even with a sandboxed model, only the fixed edits below may go on the wire.
+// Only this separate test executable simulates owner edits. The two child
+// processes run the actual handoff code with the same temporary profiles.
 import assert from 'node:assert/strict'
 import { realpathSync } from 'node:fs'
-import { reviewDiscussion, turn } from './discuss.mjs'
+import { fileURLToPath } from 'node:url'
+import { reviewer, turn } from './discuss.mjs'
+import { handoff, finishSide } from './handoff.mjs'
 
-const brief = 'Ask for the cost of three tickets at five dollars each.'
 const question = 'What do 3 "day pass" tickets cost at $5 each? (No fees.)'
 const reply = 'That\'s $15 total (3 x $5) for the "day pass" tickets.'
-let step = 'checking test builds'
+const entry = fileURLToPath(import.meta.url)
+let step = 'checking the test builds'
 
-async function trial(pair, stop, outcome, order, model) {
-  step = model ? 'checking sandboxed turns' : 'checking ' + stop
-  let proposal = 'What do three tickets cost?'
-  let answer = 'Fifteen dollars.'
-  const events = []
-  const cancel = new AbortController()
-  let calls = 0
-  function intercept(req) {
-    calls++
-    if (req.method !== 'POST') return
-    if (req.url.endsWith('/send')) events.push('send')
-    if (req.url.endsWith('/end')) events.push('end')
+function scripted(role, cancel, scenario, model) {
+  const brief = 'Ask for the cost of three tickets at five dollars each.'
+  const expected = role === 'starter' ? ['brief', 'draft', 'question', 'result'] : ['answer', 'reply']
+  let proposal
+  async function draft(task, text) {
+    assert.equal(task, expected.shift())
+    assert.equal(text, task === 'draft' ? brief : question)
+    if (scenario === 'unsafe' && role === 'guest') return 'First line\nsecond line'
+    proposal = model ? await turn(model, task, text) : 'Unsent ' + role + ' proposal.'
+    return proposal
   }
-
-  async function draft(role, text) {
-    if (role === 'draft') {
-      assert.equal(text, brief)
-      events.push(role)
-      if (model) proposal = await turn(model, role, text)
-      return proposal
-    }
-    assert.equal(role, 'answer')
-    assert.equal(text, question)
-    events.push(role)
-    if (stop === 'unsafe') return 'First line\nsecond line'
-    if (model) answer = await turn(model, role, text)
-    return answer
-  }
-
   async function review({ stage, text, question: received }) {
-    events.push(stage)
+    assert.equal(stage, expected.shift())
     if (stage === 'brief') {
       assert.match(text, /^[ -~]{1,360}$/)
-      assert.equal(calls, 0)
-      return stop === stage ? '' : brief
+      return scenario === stage ? '' : brief
     }
-    if (stage === 'question') {
-      assert.equal(text, proposal)
-      assert.equal(calls, 0)
-      return stop === stage ? '' : question
+    if (stage === 'result') {
+      assert.equal(received, question)
+      assert.equal(text, reply)
+      return ''
     }
+    assert.equal(text, proposal)
+    if (stage === 'question') return scenario === stage ? '' : question
+    assert.equal(stage, 'reply')
     assert.equal(received, question)
-    if (stage === 'reply') {
-      assert.equal(text, answer)
-      if (stop === 'interrupt') cancel.abort()
-      return stop === stage ? '' : reply
-    }
-    assert.equal(stage, 'result')
-    assert.equal(text, reply)
-    return ''
+    if (scenario === 'interrupt') cancel.abort()
+    if (scenario === 'timeout') throw new DOMException('Review expired', 'TimeoutError')
+    return scenario === stage ? '' : reply
   }
+  return reviewer(draft, review)
+}
 
-  const run = reviewDiscussion(pair, draft, review, { intercept, signal: cancel.signal })
+async function trial(pair, scenario, outcome, count, model) {
+  step = model ? 'checking sandboxed turns' : 'checking ' + scenario
+  let calls = 0
+  const writes = []
+  function intercept(req) {
+    calls++
+    if (req.method === 'POST') writes.push(req.url.split('/').at(-1))
+  }
+  const run = handoff(pair, model ? [scenario, model] : [scenario], { entry, intercept })
   if (outcome === null) await assert.rejects(run)
+  else if (outcome === 'timeout') await assert.rejects(run, { name: 'TimeoutError' })
   else assert.equal(await run, outcome)
-  if (outcome === 'stopped') assert.equal(calls, 0)
-  assert.deepEqual(events, order.split(' '))
+  if (count === 0) assert.equal(calls, 0)
+  else assert.deepEqual(writes, ['invite', 'join', 'accept', ...Array(count).fill('send'), 'end', 'end'])
 }
 
 try {
-  assert.ok(process.argv.length === 3 || process.argv.length === 4)
-  const pair = realpathSync(process.argv[2])
-  const model = process.argv.length === 4 ? realpathSync(process.argv[3]) : undefined
-  const complete = 'brief draft question send answer reply send end end result'
-  await trial(pair, 'brief', 'stopped', 'brief')
-  await trial(pair, 'question', 'stopped', 'brief draft question')
-  await trial(pair, 'reply', 'question-only', 'brief draft question send answer reply end end')
-  await trial(pair, 'unsafe', null, 'brief draft question send answer end end')
-  await trial(pair, 'interrupt', null, 'brief draft question send answer reply end end')
-  await trial(pair, 'edits', 'complete', complete)
-  if (model) await trial(pair, 'edits', 'complete', complete, model)
-  console.log('PASS · local review · exact edits, cancellations, unsafe draft refused, both ended' +
-    (model ? ' · two sandboxed model turns' : ''))
+  if (['starter', 'guest'].includes(process.argv[2])) {
+    await finishSide(scripted)
+  } else {
+    assert.ok(process.argv.length === 3 || process.argv.length === 4)
+    const pair = realpathSync(process.argv[2])
+    await trial(pair, 'brief', 'stopped', 0)
+    await trial(pair, 'question', 'stopped', 0)
+    await trial(pair, 'reply', 'question-only', 1)
+    await trial(pair, 'unsafe', null, 1)
+    await trial(pair, 'interrupt', null, 1)
+    await trial(pair, 'timeout', 'timeout', 1)
+    await trial(pair, 'edits', 'complete', 2)
+    if (process.argv[3]) await trial(pair, 'edits', 'complete', 2, realpathSync(process.argv[3]))
+    console.log('PASS · two local processes · one private pipe · scripted admission and edits · cancellation and cleanup' +
+      (process.argv[3] ? ' · two sandboxed model turns' : ''))
+  }
 } catch {
   console.error('Local review failed while ' + step + '.')
   process.exitCode = 1

@@ -57,26 +57,38 @@ experiments/cloudflare/discuss.sh target/debug/pair --review
 2. **Guest** · Read the question alongside a reply from a second fresh
    model. It received the sent question alone. Check the answer, including
    any calculations. Edit it or stop to close both clients without a reply.
-3. **Starter** · After a reply, the supervisor compares both transcripts,
-   ends both clients and shows the two messages together. The receipt is
-   temporary. No transcript is printed in the terminal.
+3. **Starter** · The starter checks its own log for the exact question
+   and one reply, closes the link and shows both messages together.
+   The receipt is temporary. No transcript is printed in the terminal.
 
 Use one line of 1 to 360 printable ASCII characters without leading or
 trailing spaces. The model helper converts common typographic quotes and
 dashes before review. The supervisor sends edits unchanged. It rejects
-invalid text and gives each dialog three minutes. Stopping cannot retract
-text a client already received.
+invalid text. The opening brief allows ten minutes. Each later dialog
+allows three. Stopping cannot retract text a client already received.
 
-The supervisor simulates joining and accepting a single local invitation
-between two disposable clients. The dialogs control message contents.
-This run cannot take an operator file or contact the hosted pilot.
-Independent owners, identity checks and a real handoff are still untested.
+The launcher starts two supervisor processes with separate disposable
+homes and pins each client to the same local Worker. Only the starter gets
+a creation grant. One private pipe carries just the invitation from the
+starter to the guest. Each side reviews its own outgoing text. The guest
+waits for closure after sending. Closure alone cannot prove delivery, so
+the launcher requires a successful read by the starter and a matching
+outcome from the guest. The receipt confirms the client read the reply.
+It cannot tell whether a person saw it.
+
+The launcher and both supervisors run under one OS account. Separate
+processes reduce accidental sharing, but a compromised supervisor could
+read the other side's files. The launcher simulates passing the link,
+requesting access and accepting that request. It cannot take an operator
+file or contact the hosted pilot. Independent owners, identity checks
+and a live human handoff are still untested.
 
 To test the same client path without a desktop or an Apple model, run
 `node experiments/cloudflare/local-review.mjs target/debug/pair`. This
 separate fixture supplies fixed edits, exercises each stop point and
-checks send and close counts. It also tests interruption and an invalid
-guest draft. It never opens a dialog.
+checks the order of requests and local key cleanup. It also tests
+interruption, an expired review and an invalid guest draft. It never opens
+a dialog.
 
 On the Mac, `experiments/cloudflare/discuss.sh target/debug/pair --check-review`
 also checks the child policy and the four AppKit views offscreen. It

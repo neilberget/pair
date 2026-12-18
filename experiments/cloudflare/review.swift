@@ -89,7 +89,7 @@ struct Wording {
             shown = "Your question"
             subject = "Reply from the guest · Untrusted text"
             action = "Done"
-            help = "Both clients have closed. This is your last look at the exchange."
+            help = "The link is closed. This is your last look at the exchange."
         }
     }
 }

@@ -40,13 +40,10 @@ export async function turn(model, role, text, expectRefusal = false) {
 }
 
 let step = 'checking the trusted test builds'
-async function exchange(pair, env, origin, pinned, prompt, reply, signal) {
+async function exchange(pair, env, origin, pinned, prompt, reply) {
   const root = mkdtempSync(join(tmpdir(), 'pair-discuss-'))
   let starter, guest, a, b
-  const run = (client, args, text) => {
-    if (args[0] !== 'end') signal?.throwIfAborted()
-    return invoke(pair, client, args, text)
-  }
+  const run = (client, args, text) => invoke(pair, client, args, text)
   const handle = output => output.match(/\bl[0-9a-f]{16}\b/)?.[0]
   try {
     const creator = mintCreator(env, 'discuss', Date.now() + 300000)
@@ -76,22 +73,19 @@ async function exchange(pair, env, origin, pinned, prompt, reply, signal) {
 
     step = 'asking the guest model'
     const answer = await reply(received[0].text)
-    if (answer !== '') {
-      step = 'delivering and reading the one reply'
-      await run(guest, ['send', b], answer)
-      check((await run(starter, ['wait', a, '--after', '1'])).includes('2 of 40'))
-      const log = await run(starter, ['log', a])
-      const entries = JSON.parse(log)
-      check(entries.length === 2 && entries[0].side === 'starter' && entries[0].text === prompt &&
-        entries[1].side === 'guest' && entries[1].text === answer && await run(guest, ['log', b]) === log)
-    }
+    step = 'delivering and reading the one reply'
+    await run(guest, ['send', b], answer)
+    check((await run(starter, ['wait', a, '--after', '1'])).includes('2 of 40'))
+    const log = await run(starter, ['log', a])
+    const entries = JSON.parse(log)
+    check(entries.length === 2 && entries[0].side === 'starter' && entries[0].text === prompt &&
+      entries[1].side === 'guest' && entries[1].text === answer && await run(guest, ['log', b]) === log)
 
     step = 'ending both clients'
     await run(starter, ['end', a])
     a = undefined
     await run(guest, ['end', b])
     b = undefined
-    return answer
   } finally {
     if (a) await run(starter, ['end', a]).catch(() => {})
     if (b) await run(guest, ['end', b]).catch(() => {})
@@ -126,7 +120,7 @@ async function timer(pair, model, minutes, file) {
 
 // Every string reviewed, released and shown again must have one visible
 // representation. Fail closed instead of trimming or repairing an edit.
-function line(text) {
+export function line(text) {
   if (typeof text !== 'string' || text.length === 0 || text.length > 360 ||
       /[^ -~]/.test(text) || text.trim() !== text) {
     throw new RangeError('Expected a single line of 1 to 360 printable ASCII characters without padding')
@@ -134,40 +128,39 @@ function line(text) {
   return text
 }
 
-// Keep free text on loopback by construction. The review callback returns
-// the exact text to use, never a reusable yes or a command from the model.
-export async function reviewDiscussion(pair, draft, review, { intercept, signal } = {}) {
+// Each side keeps its own decisions. Validate every line before it
+// reaches either a model or a review view. Never reuse an approval.
+export function reviewer(draft, review) {
   const ask = async (stage, text, question) => {
-    step = 'reviewing the ' + stage
     const decision = await review(question === undefined
       ? { stage, text: line(text) } : { stage, text: line(text), question: line(question) })
     return decision === '' ? '' : line(decision)
   }
-  const brief = await ask('brief', 'Ask for a rainy-day backup plan for a picnic for four, with one tradeoff.')
-  if (!brief) return 'stopped'
-  step = 'drafting the question'
-  const question = await ask('question', await draft('draft', brief))
-  if (!question) return 'stopped'
-
-  step = 'starting local workerd'
-  const { withLocalRelay } = await import('./fixture.mjs')
-  const answer = await withLocalRelay((env, origin) =>
-    exchange(pair, env, origin, false, question, async received =>
-      ask('reply', await draft('answer', received), received), signal), intercept)
-  if (!answer) return 'question-only'
-  // Both clients have already ended. The receipt cannot trigger a send.
-  const viewed = await ask('result', answer, question)
-  check(viewed === '' || viewed === answer)
-  return 'complete'
+  return {
+    async prepare() {
+      const brief = await ask('brief', 'Ask for a rainy-day backup plan for a picnic for four, with one tradeoff.')
+      return brief ? ask('question', await draft('draft', brief)) : ''
+    },
+    async respond(question) {
+      return ask('reply', await draft('answer', line(question)), question)
+    },
+    async receipt(question, answer) {
+      const viewed = await ask('result', answer, question)
+      check(viewed === '' || viewed === answer)
+    },
+  }
 }
 
-function dialog(program, request, signal) {
+export function dialog(program, request, signal) {
   return new Promise((resolve, reject) => {
     const child = execFile(program, [], {
-      cwd: dirname(program), env: {}, timeout: 180000,
+      // Allow time to switch back to the app before starting the trial.
+      cwd: dirname(program), env: {}, timeout: request.stage === 'brief' ? 600000 : 180000,
       signal, killSignal: 'SIGKILL', maxBuffer: 8192, encoding: 'utf8',
     }, (error, stdout) => {
       if (signal.aborted) resolve('')
+      else if (error?.killed && request.stage === 'result') resolve('')
+      else if (error?.killed) reject(new DOMException('Review expired', 'TimeoutError'))
       else if (error) reject(new Error())
       else resolve(stdout)
     })
@@ -200,16 +193,18 @@ async function main() {
   const stop = new AbortController()
   process.on('SIGINT', () => stop.abort())
   process.on('SIGTERM', () => stop.abort())
-  const outcome = await reviewDiscussion(pair, (role, text) => turn(model, role, text),
-    request => stop.signal.aborted ? '' : dialog(viewer, request, stop.signal), { signal: stop.signal })
+  step = 'running the two local supervisors'
+  const { handoff } = await import('./handoff.mjs')
+  const outcome = await handoff(pair, [model, viewer], { signal: stop.signal })
   console.log({
     stopped: 'Stopped before sharing. Nothing sent.',
     'question-only': 'Stopped after the question. No reply sent. Both clients ended.',
-    complete: 'Question and reply matched on both clients. Both ended.',
+    complete: 'The starter client received the reply. Both clients ended.',
   }[outcome])
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(() => {
-  console.error('Discussion trial failed while ' + step + '. No unsandboxed fallback.')
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error => {
+  if (error.name === 'TimeoutError') console.error('The review window timed out. No pending draft was sent.')
+  else console.error('Discussion trial failed while ' + step + '. No unsandboxed fallback.')
   process.exitCode = 1
 })

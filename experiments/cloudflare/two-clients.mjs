@@ -43,6 +43,10 @@ export function home(root, name, profile) {
   return { HOME: dir, CLAUDE_CODE_SESSION_ID: 'synthetic-' + name }
 }
 
+// Only this precise, terminal response distinguishes a closed room from
+// a timeout or transport failure. It does not prove a peer read anything.
+export class LinkClosed extends Error {}
+
 // Keep the event loop free for the local harness. Never propagate child
 // diagnostics, command lines, URLs, profiles or message text on failure.
 export function invoke(binary, client, args, input, refusal) {
@@ -51,6 +55,8 @@ export function invoke(binary, client, args, input, refusal) {
       cwd: client.HOME, env: client, encoding: 'utf8', timeout: 45000, killSignal: 'SIGKILL',
     }, (error, stdout, stderr) => {
       if (refusal ? error?.code === 1 && stderr.includes(refusal) : !error) resolve(stdout)
+      else if (!refusal && error?.code === 1 &&
+        stderr.includes('link closed or expired. Use remote end to remove its local keys')) reject(new LinkClosed())
       else reject(new Error())
     })
     child.stdin?.on('error', () => {}) // Early refusal can close stdin before the write.
