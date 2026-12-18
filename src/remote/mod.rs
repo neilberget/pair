@@ -25,8 +25,11 @@ use std::{
 
 const HELP: &str = "\
 Private one-link pilot · synthetic examples only, with a trusted relay profile.
+  pair remote login [ORIGIN]        sign in to a trusted relay in your own terminal
+  pair remote logout                remove the sign-in and try to revoke it at the relay
   pair remote share                 create one expiring link
-  pair remote share --again HANDLE  replace a link that expired or went unused with a fresh one
+  pair remote share --verified      allow signed-in guests only
+  pair remote share --again HANDLE  replace an unused link with the same sign-in requirement
   pair remote inspect               check a link on stdin offline and show the installed Pair version
   pair remote connect --confirm     request access using that link on stdin
   pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
@@ -41,8 +44,10 @@ Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote clean-links           preview local records unchanged for 30 minutes
   pair remote clean-links --confirm remove those old keys in an owner terminal
 Cleanup is offline. It cannot close a session on the relay.
-Never give anyone your profile. Ask before requesting or accepting access.
-Sharing a link allows one request. A request does not verify a person's identity.
+Only the owner runs login and logout. Keep your profile and codes private.
+Login uses the build's relay or the origin in ~/.config/pair/links.json.
+When signed in, the other side sees your name. The relay vouches for names.
+Sharing a link allows one request. Ask before requesting or accepting access.
 Send text of any shape with a quoted here-document. The shell leaves it alone:
   pair remote send HANDLE <<'PAIR'
   Quotes, $signs and `backticks` stay as written, on as many lines as needed.
@@ -162,11 +167,14 @@ pub fn run(rest: Vec<String>) -> Result {
         }
         "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
         | "send" | "log" | "end" => links::run(verb, args),
-        "clean-links" => {
+        "login" | "logout" | "clean-links" => {
             owner()?;
-            match args {
-                [] => links::clean(false),
-                [flag] if flag == "--confirm" => links::clean(true),
+            match (verb.as_str(), args) {
+                ("login", []) => links::login::login(None),
+                ("login", [origin]) => links::login::login(Some(origin)),
+                ("logout", []) => links::login::logout(),
+                ("clean-links", []) => links::clean(false),
+                ("clean-links", [flag]) if flag == "--confirm" => links::clean(true),
                 _ => Err(HELP.into()),
             }
         }

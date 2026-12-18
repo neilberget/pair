@@ -1,11 +1,13 @@
 //! One pinned HTTPS origin per installation. A pasted URL cannot choose a
 //! destination, proxy, redirect or credential. Never print a response body.
-use super::{crypto::key, local};
+use super::{NO_PROFILE, creator, crypto::key, local, login::Login};
 use crate::Result;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::time::Duration;
-use ureq::{Agent, tls::TlsConfig};
+use ureq::{Agent, Body, http::Response, tls::TlsConfig};
+
+const PIN: Option<&str> = option_env!("PAIR_LINK_ORIGIN");
 
 pub(super) const CLOSED: &str = "link closed or expired. Use remote end to remove its local keys";
 
@@ -15,6 +17,7 @@ pub(super) enum RelayError {
     Invalid,
     Closed,
     Refused,
+    SignIn,
     Conflict,
 }
 
@@ -26,6 +29,7 @@ impl From<RelayError> for String {
             RelayError::Invalid => "invalid response from the Pair relay",
             RelayError::Closed => CLOSED,
             RelayError::Refused => "access refused. Check the link or pilot credentials",
+            RelayError::SignIn => "sign-in required",
             RelayError::Conflict => {
                 "link already claimed or session changed. Check status before retrying"
             }
@@ -61,19 +65,72 @@ fn origin_ok(origin: &str) -> bool {
             .is_some_and(|t| t.bytes().all(|c| c.is_ascii_lowercase()))
 }
 
-pub(super) fn profile() -> Result<local::Profile> {
-    let pin = option_env!("PAIR_LINK_ORIGIN");
+pub(super) fn trusted(origin: &str) -> Result {
+    if !origin_ok(origin) || PIN.is_some_and(|p| p != origin) {
+        return Err("invalid or mismatched relay profile. Check the trusted installation".into());
+    }
+    Ok(())
+}
+
+pub(super) fn login_origin(argument: Option<&str>) -> Result<String> {
+    let origin = match argument.or(PIN) {
+        Some(origin) => origin.to_owned(),
+        None => {
+            local::profile()?
+                .ok_or("give the trusted relay origin with pair remote login ORIGIN")?
+                .origin
+        }
+    };
+    trusted(&origin)?;
+    Ok(origin)
+}
+
+pub(super) enum Profile {
+    SignedIn(Login),
+    SignedOut(local::Profile),
+}
+
+impl Profile {
+    pub fn origin(&self) -> &str {
+        match self {
+            Self::SignedIn(login) => &login.origin,
+            Self::SignedOut(profile) => &profile.origin,
+        }
+    }
+
+    pub fn login(&self) -> Option<&Login> {
+        match self {
+            Self::SignedIn(login) => Some(login),
+            Self::SignedOut(_) => None,
+        }
+    }
+
+    pub fn starter(&self) -> Result<&str> {
+        match self {
+            Self::SignedIn(login) => Ok(&login.token),
+            Self::SignedOut(profile) => {
+                let grant = profile.creator.as_deref().ok_or(NO_PROFILE)?;
+                creator(grant)?;
+                Ok(grant)
+            }
+        }
+    }
+}
+
+pub(super) fn profile() -> Result<Profile> {
+    if let Some(login) = local::login()? {
+        login.validate()?;
+        return Ok(Profile::SignedIn(login));
+    }
     let profile = match local::profile()? {
         Some(p) => p,
         None => local::Profile {
-            origin: pin.ok_or("no trusted link relay. Use a verified pilot build or an independently provisioned profile")?.into(),
+            origin: PIN.ok_or("no trusted link relay. Use a verified pilot build or an independently provisioned profile")?.into(),
             creator: None,
         },
     };
-    if !origin_ok(&profile.origin) || pin.is_some_and(|p| p != profile.origin) {
-        return Err("invalid or mismatched relay profile. Check the trusted installation".into());
-    }
-    Ok(profile)
+    trusted(&profile.origin)?;
+    Ok(Profile::SignedOut(profile))
 }
 
 pub(super) fn participant(token: &str) -> bool {
@@ -102,20 +159,47 @@ impl Api {
         Self { origin, agent }
     }
 
+    pub fn oauth(&self, path: &str, body: Value) -> Result<Response<Body>> {
+        self.agent
+            .post(format!("{}/oauth/{path}", self.origin))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .map_err(|_| RelayError::Unavailable.into())
+    }
+
     pub fn call<T: DeserializeOwned>(
         &self,
         path: &str,
         token: &str,
         body: Option<Value>,
     ) -> std::result::Result<T, RelayError> {
+        self.request(path, token, body, None)
+    }
+
+    pub fn request<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        login: Option<&Login>,
+    ) -> std::result::Result<T, RelayError> {
         let uri = format!("{}/v2/{path}", self.origin);
         let auth = format!("Bearer {token}");
-        let mut response = if let Some(data) = body {
-            self.agent
+        let response = if let Some(data) = body {
+            let mut post = self
+                .agent
                 .post(uri)
                 .header("Authorization", auth)
-                .header("Content-Type", "application/json")
-                .send(data.to_string().as_bytes())
+                .header("Content-Type", "application/json");
+            if path.ends_with("/join")
+                && let Some(login) = login
+            {
+                if login.origin != self.origin {
+                    return Err(RelayError::Refused);
+                }
+                post = post.header("Pair-Identity", &login.token);
+            }
+            post.send(data.to_string().as_bytes())
         } else {
             self.agent.get(uri).header("Authorization", auth).call()
         }
@@ -125,20 +209,27 @@ impl Api {
             201 if path == "invite" => {}
             200 if path != "invite" => {}
             404 | 410 => return Err(RelayError::Closed),
+            403 if path.ends_with("/join") => return Err(RelayError::SignIn),
             401 | 403 => return Err(RelayError::Refused),
             409 => return Err(RelayError::Conflict),
             429 => return Err(RelayError::Busy),
             500..=599 => return Err(RelayError::Unavailable),
             _ => return Err(RelayError::Invalid),
         }
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(256 * 1024)
-            .read_to_vec()
-            .map_err(|_| RelayError::Invalid)?;
-        serde_json::from_slice(&bytes).map_err(|_| RelayError::Invalid)
+        read(response)
     }
+}
+
+pub(super) fn read<T: DeserializeOwned>(
+    mut response: Response<Body>,
+) -> std::result::Result<T, RelayError> {
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024)
+        .read_to_vec()
+        .map_err(|_| RelayError::Invalid)?;
+    serde_json::from_slice(&bytes).map_err(|_| RelayError::Invalid)
 }
 
 #[cfg(test)]

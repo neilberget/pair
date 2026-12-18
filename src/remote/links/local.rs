@@ -1,5 +1,6 @@
 //! Private pilot credentials and per-link state. Nothing in links/ is a
 //! local pair's meta.json. The CLI holds a Record only for one operation.
+use super::login::Login;
 use crate::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -19,6 +20,10 @@ use zeroize::Zeroizing;
 
 const DIRECTORY: &str = "use real directories you own under HOME, writable only by you";
 const PROFILE: &str = "invalid ~/.config/pair/links.json. Use a private file you own, mode 0600";
+const LOGIN: &str = "invalid ~/.config/pair/login.json. Use a private file you own, mode 0600";
+const CONFIG: [&CStr; 2] = [c".config", c"pair"];
+const SIGN_IN: &CStr = c"login.json";
+const SCRATCH: &CStr = c".login.json.tmp";
 const STATE: &str = "missing or invalid private link record. Check the local handle";
 const GONE: &str = "no link with this handle here. If you ended that session, a late notice for it needs no action";
 const SAVE: &str = "could not save the private link record";
@@ -173,21 +178,66 @@ pub(super) fn profile() -> Result<Option<Profile>> {
 }
 
 fn profile_at(home: &Path) -> Result<Option<Profile>> {
-    let Some(dir) = directory(home, &[c".config", c"pair"], false)? else {
+    config(home, c"links.json", PROFILE)
+}
+
+pub(super) fn login() -> Result<Option<Login>> {
+    config(&home()?, SIGN_IN, LOGIN)
+}
+
+fn config<T: DeserializeOwned>(home: &Path, name: &CStr, error: &str) -> Result<Option<T>> {
+    let Some(dir) = directory(home, &CONFIG, false)? else {
         return Ok(None);
     };
-    let file = match open_at(&dir, c"links.json", libc::O_RDONLY) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(PROFILE.into()),
-    };
-    let bytes = contents(&file, 8192, PROFILE)?;
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(PROFILE.into());
+    optional(&dir, name, error)?
+        .map(|file| parse_config(&file, error))
+        .transpose()
+}
+
+fn optional(dir: &File, name: &CStr, error: &str) -> Result<Option<File>> {
+    match open_at(dir, name, libc::O_RDONLY) {
+        Ok(file) if private(&file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        _ => Err(error.into()),
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| PROFILE.into())
+}
+
+fn parse_config<T: DeserializeOwned>(file: &File, error: &str) -> Result<T> {
+    let bytes = contents(file, 8192, error)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(error.into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| error.into())
+}
+
+// Serialize changes even on first sign-in, when there is no file to lock.
+// Logout takes just the credential it removed, so a slow revocation cannot
+// erase a newer sign-in.
+pub(super) fn update_login(login: Option<&Login>) -> Result<Option<Login>> {
+    update_login_at(&home()?, login)
+}
+
+fn update_login_at(home: &Path, login: Option<&Login>) -> Result<Option<Login>> {
+    const CHANGE: &str = "could not update ~/.config/pair/login.json";
+    let Some(dir) = directory(home, &CONFIG, login.is_some())? else {
+        return Ok(None);
+    };
+    dir.lock().map_err(|_| CHANGE)?;
+    if let Some(tmp) = optional(&dir, SCRATCH, LOGIN)? {
+        same(&dir, SCRATCH, &tmp).map_err(|_| CHANGE)?;
+        unlink(&dir, SCRATCH).map_err(|_| CHANGE)?;
+    }
+    let current = optional(&dir, SIGN_IN, LOGIN)?;
+    let mut removed = None;
+    if let Some(login) = login {
+        publish(&dir, SIGN_IN, SCRATCH, login, current.as_ref()).map_err(|_| CHANGE)?;
+    } else if let Some(file) = current {
+        removed = Some(parse_config(&file, LOGIN)?);
+        same(&dir, SIGN_IN, &file).map_err(|_| CHANGE)?;
+        unlink(&dir, SIGN_IN).map_err(|_| CHANGE)?;
+    }
+    dir.sync_all().map_err(|_| CHANGE)?;
+    Ok(removed)
 }
 
 pub(super) struct Record {
@@ -199,6 +249,46 @@ pub(super) struct Record {
 }
 
 const NEW: i32 = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+
+fn publish(
+    dir: &File,
+    name: &CStr,
+    tmp: &CStr,
+    value: &impl Serialize,
+    current: Option<&File>,
+) -> Result<File> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| SAVE)?);
+    if bytes.len() > LIMIT {
+        return Err(SAVE.into());
+    }
+    let mut file = open_at(dir, tmp, NEW).map_err(|_| SAVE)?;
+    let write = || -> Result<File> {
+        // Lock the replacement before publishing it. Link records stay
+        // locked even for a reader that opens the new inode.
+        file.lock().map_err(|_| SAVE)?;
+        if !private(&file) {
+            return Err(SAVE.into());
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| SAVE)?;
+        if let Some(held) = current {
+            same(dir, name, held)?;
+        } else if optional(dir, name, SAVE)?.is_some() {
+            return Err(SAVE.into());
+        }
+        same(dir, tmp, &file)?;
+        let fd = dir.as_raw_fd();
+        // SAFETY: both names are NUL-terminated and dir is live.
+        if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, name.as_ptr()) } != 0 {
+            return Err(SAVE.into());
+        }
+        Ok(file)
+    };
+    write().inspect_err(|_| {
+        let _ = unlink(dir, tmp);
+    })
+}
 
 impl Record {
     pub(super) fn create(handle: &str) -> Result<Self> {
@@ -280,35 +370,14 @@ impl Record {
     }
 
     pub(super) fn save<T: Serialize>(&self, value: &T) -> Result {
-        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| SAVE)?);
-        if bytes.len() > LIMIT {
-            return Err(SAVE.into());
-        }
-        let mut file = open_at(&self.dir, &self.tmp, NEW).map_err(|_| SAVE)?;
-        let publish = || -> Result {
-            // Lock the replacement before publishing it. Readers always
-            // serialize with us, regardless of which inode they opened.
-            file.lock().map_err(|_| SAVE)?;
-            if !private(&file) {
-                return Err(SAVE.into());
-            }
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| SAVE)?;
-            self.current()?;
-            self.check_file(&self.tmp, &file)?;
-            let dir = self.dir.as_raw_fd();
-            // SAFETY: both names are NUL-terminated and dir is live.
-            if unsafe { libc::renameat(dir, self.tmp.as_ptr(), dir, self.name.as_ptr()) } != 0 {
-                return Err(SAVE.into());
-            }
-            *self.locked.borrow_mut() = file;
-            Ok(())
-        };
-        if let Err(error) = publish() {
-            let _ = unlink(&self.dir, &self.tmp);
-            return Err(error);
-        }
+        let file = publish(
+            &self.dir,
+            &self.name,
+            &self.tmp,
+            value,
+            Some(&self.locked.borrow()),
+        )?;
+        *self.locked.borrow_mut() = file;
         self.dir.sync_all().map_err(|_| SAVE.into())
     }
 
@@ -486,6 +555,76 @@ mod tests {
         let at = SystemTime::now() - Duration::from_secs(minutes * 60);
         let file = File::options().write(true).open(path).unwrap();
         file.set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn login_replaces_a_private_file_and_leaves_the_grant_alone() {
+        let home = Home::new();
+        let dir = home.0.join(".config/pair");
+        let path = dir.join("login.json");
+        let read = || config::<Login>(&home.0, SIGN_IN, LOGIN);
+        assert!(update_login_at(&home.0, None).unwrap().is_none());
+        assert!(!dir.exists());
+        let mut login = Login {
+            origin: "https://pair.example".into(),
+            token: "first".into(),
+            user: "sam".into(),
+        };
+        update_login_at(&home.0, Some(&login)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let old = File::open(&path).unwrap();
+        let grant = dir.join("links.json");
+        fs::write(&grant, GOOD).unwrap();
+        mode(&grant, 0o600);
+        let tmp = dir.join(".login.json.tmp");
+        fs::write(&tmp, "interrupted").unwrap();
+        mode(&tmp, 0o600);
+        login.token = "second".into();
+        update_login_at(&home.0, Some(&login)).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(old.metadata().unwrap().nlink(), 0);
+        assert_eq!(read().unwrap().unwrap().token, "second");
+        assert_eq!(update_login_at(&home.0, None).unwrap().unwrap().token, "second");
+        assert!(read().unwrap().is_none());
+        assert_eq!(fs::read_to_string(grant).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn login_refuses_linked_or_shared_files_for_reads_writes_and_removal() {
+        let home = Home::new();
+        let dir = home.0.join(".config/pair");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login.json");
+        let tmp = dir.join(".login.json.tmp");
+        let target = dir.join("other");
+        let login = Login {
+            origin: "https://pair.example".into(),
+            token: "synthetic".into(),
+            user: "sam".into(),
+        };
+        let bytes = serde_json::to_vec(&login).unwrap();
+        fs::write(&target, &bytes).unwrap();
+        mode(&target, 0o600);
+        let refuse = || {
+            assert!(config::<Login>(&home.0, SIGN_IN, LOGIN).is_err());
+            assert!(update_login_at(&home.0, Some(&login)).is_err());
+            assert!(update_login_at(&home.0, None).is_err());
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+        };
+        symlink(&target, &path).unwrap();
+        refuse();
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&target, &path).unwrap();
+        refuse();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        mode(&path, 0o640);
+        refuse();
+        mode(&path, 0o600);
+        symlink(&target, &tmp).unwrap();
+        assert!(update_login_at(&home.0, Some(&login)).is_err());
+        assert!(tmp.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), bytes);
     }
 
     #[test]

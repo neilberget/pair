@@ -13,6 +13,29 @@ export interface GatewayEnv {
 
 export type Phase = 'open' | 'pending' | 'connected' | 'ended'
 
+/**
+ * Who signed in on each side of a room, as the host's own `authenticate`
+ * named them. Null for a side that did not: a starter with a creation grant,
+ * or a guest who showed no token.
+ */
+export interface RoomUsers {
+  starter: string | null
+  guest: string | null
+}
+
+/** What a host that signs users in gives relay(). Every part is optional. */
+export interface RelayHooks {
+  /**
+   * Whose sign-in token this is, or null if it is unknown or revoked. Called
+   * for an invite whose bearer is not a creation grant, and for a join that
+   * shows a token in its `Pair-Identity` header. It is asked every time, so
+   * a revoked token stops working at once. `user` must be 1 to 32 of
+   * A-Z, a-z, 0-9, ".", "_" and "-", starting with a letter or digit, or it
+   * counts as null. What this throws becomes a 503.
+   */
+  authenticate?(token: string): { user: string } | null | Promise<{ user: string } | null>
+}
+
 /** One change to one room. Metadata only: never a message, key, proof or token. */
 export interface RoomEvent {
   type: 'invite' | 'join' | 'accept' | 'send' | 'end'
@@ -27,8 +50,10 @@ export interface RoomEvent {
   messages: number
   /** When the room ends if nothing else happens. Absent on an end. */
   expires?: number
-  /** On an invite: the subject of the creation grant that made the room. */
+  /** On an invite: the subject of the creation grant that made the room, or the signed-in starter's name. */
   subject?: string
+  /** On every event of a room where a side signed in, or that takes signed-in guests only. */
+  users?: RoomUsers
   /** On a join: the name the guest gave. Nothing verifies it. */
   guest?: string
   /** On an end: who ended it. */
@@ -44,8 +69,11 @@ export class PairRoom<Env extends GatewayEnv = GatewayEnv> extends DurableObject
   observe(event: RoomEvent): void | Promise<void>
 }
 
-/** The answer to a request under /v2/ or /join/, or null for any other path. */
-export function relay(request: Request, env: GatewayEnv): Promise<Response | null>
+/**
+ * The answer to a request under /v2/ or /join/, or null for any other path.
+ * With no hooks the relay knows nobody by name and behaves as it does alone.
+ */
+export function relay(request: Request, env: GatewayEnv, hooks?: RelayHooks): Promise<Response | null>
 
 /**
  * Ends a room in any phase. True if there was one to end, and then observe()

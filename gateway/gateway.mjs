@@ -1,6 +1,7 @@
 // The relay as a module. worker.mjs deploys it by itself. A host Worker can
 // mount it instead: it exports a subclass of PairRoom bound as ROOMS, passes
-// requests to relay() and ends a room with closeRoom(). README.md has both.
+// requests to relay() and ends a room with closeRoom(). It can also say whose
+// sign-in token a caller holds. README.md has all of it.
 // Never serve code, return a private key, or log a URL, header or message.
 import { DurableObject } from 'cloudflare:workers'
 import { common, here, readBody, refuse } from './http.mjs'
@@ -11,6 +12,18 @@ import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './g
 const first = links => links.entries().next().value ?? []
 // The prefix keeps these rooms apart from any a wrapper derives another way.
 const named = (env, id) => env.ROOMS.getByName('v2:' + id)
+const TOKEN = /^[A-Za-z0-9._-]{1,128}$/
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+const signIn = () => Response.json({ error: 'Sign-in required' }, { status: 403, headers: common })
+
+// The name the host vouches for behind a sign-in token, or null: no host
+// hook, no such token, or an answer that is not a short plain name. The
+// relay never looks inside the token and never stores it.
+async function vouched(hooks, token) {
+  if (!hooks.authenticate || typeof token !== 'string' || !TOKEN.test(token)) return null
+  const user = (await hooks.authenticate(token))?.user
+  return typeof user === 'string' && NAME.test(user) ? user : null
+}
 
 // What a host is told about one change: which room, when and how much.
 // Never what was said: no box, key, proof, token or credential is copied.
@@ -19,7 +32,9 @@ function describe(room, before, after, { action, done, subject, actor }, at) {
   // A retired ID that has since been forgotten counts as no room at all.
   const prior = before?.phase === 'ended' ? undefined : before
   const messages = (after.messages ?? prior?.messages ?? []).length
-  const event = { room, at, phase: after.phase, was: prior?.phase ?? null, messages }
+  // Names the host itself vouched for. A room where nobody signed in has none.
+  const users = after.users ?? prior?.users
+  const event = { room, at, phase: after.phase, was: prior?.phase ?? null, messages, ...(users && { users }) }
   if (after.phase === 'ended') {
     if (!prior) return null
     const by = !done ? 'expiry' : action === 'close' ? 'host' : actor
@@ -41,7 +56,8 @@ export class PairRoom extends DurableObject {
   observe(_event) {}
 
   // `subject` and `actor` only label the event. Neither is checked or stored.
-  async perform({ action, id, body, authorization, subject, actor }) {
+  // `user` is a name the host vouched for in relay(). The room keeps it.
+  async perform({ action, id, body, authorization, subject, actor, user }) {
     const storage = this.ctx.storage
     const links = storage.kv.get('room') ?? new Map()
     const [held, before] = first(links)
@@ -52,7 +68,7 @@ export class PairRoom extends DurableObject {
     if (action === 'close') {
       result = { status: registry.close(held) ? 200 : 404, payload: null }
     } else if (action !== 'alarm') {
-      result = registry.transact(id, action, body, authorization)
+      result = registry.transact(id, action, body, authorization, user)
     }
     const [room, after] = first(links)
     if (after !== before) {
@@ -84,7 +100,10 @@ export class PairRoom extends DurableObject {
 // a signed grant for one thing: creating rooms, one join, or one side of one
 // room. All of them are checked here, before a room's storage is reached.
 // The room object keeps the registry's own bearer checks behind this one.
-async function v2(request, env, url) {
+// A host that signs users in adds one more caller: the holder of a sign-in
+// token, who may create rooms as a creation grant does, and may show the
+// token beside a join grant to be named to the other side.
+async function v2(request, env, url, hooks) {
   if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return refuse(403)
   const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end|read))?)$/.exec(url.pathname)
   if (!route || (!route[1] && !key(route[2]))) return refuse(404)
@@ -93,13 +112,22 @@ async function v2(request, env, url) {
   const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
   // What the registry is shown: the starter credential to create a room,
   // nothing for a join, and otherwise the participant token it issued.
-  let authorization, subject, actor
+  let authorization, subject, actor, user
   if (action === 'invite') {
+    // A creation grant names an operator's label. Only a sign-in is a verified name.
     subject = verifyCreator(env, offered)?.subject
+    if (!subject) subject = user = await vouched(hooks, offered)
     if (!subject) return refuse(401)
     authorization = 'Bearer ' + env.STARTER_CREDENTIAL
   } else if (action === 'join') {
     if (!verifyJoin(env, id, offered)) return refuse(401)
+    // Optional, and beside the join grant. One that no longer stands is refused,
+    // never quietly dropped: the guest would be shown as someone they are not.
+    const shown = request.headers.get('pair-identity')
+    if (shown !== null && hooks.authenticate) {
+      user = await vouched(hooks, shown)
+      if (!user) return signIn()
+    }
   } else {
     const held = unwrapToken(env, id, offered)
     if (!held) return refuse(401)
@@ -113,10 +141,12 @@ async function v2(request, env, url) {
   if (body instanceof Response) return body
   if (action === 'invite') {
     if (!key(body?.id)) return refuse(400)
+    // Without a host that signs users in, no guest could ever join such a room.
+    if (body.verified !== undefined && !hooks.authenticate) return refuse(400)
     id = body.id
   }
   let { status, payload } = await named(env, id).perform({
-    action, id: action === 'invite' ? null : id, body, authorization, subject, actor,
+    action, id: action === 'invite' ? null : id, body, authorization, subject, actor, user,
   })
   if (action === 'invite' && status === 201) {
     payload = {
@@ -130,15 +160,17 @@ async function v2(request, env, url) {
 }
 
 // The answer to a request under /v2/ or /join/, or null for any other
-// path, which is the host's to answer.
-export async function relay(request, env) {
+// path, which is the host's to answer. `hooks.authenticate`, if the host
+// gives one, turns a sign-in token into { user } or null. What it throws
+// is a 503.
+export async function relay(request, env, hooks = {}) {
   const url = new URL(request.url)
   const page = url.pathname.startsWith('/join/')
   if (!page && !url.pathname.startsWith('/v2/')) return null
   try {
     if (!key(env.STARTER_CREDENTIAL)) return refuse(503)
     if (!here(url, env)) return refuse(404)
-    if (!page) return await v2(request, env, url)
+    if (!page) return await v2(request, env, url, hooks)
     // Unauthenticated previews never consult storage, even for a real link.
     if (!key(/^\/join\/([A-Za-z0-9_-]{43})$/.exec(url.pathname)?.[1])) return refuse(404)
     if (!['GET', 'HEAD'].includes(request.method)) return refuse(405)

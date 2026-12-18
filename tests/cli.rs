@@ -858,6 +858,9 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
+        for snippet in ["pair remote login", "pair remote logout", "Never run either", "pair remote share --verified", "exact Request line from status"] {
+            assert!(skill.contains(snippet), "{root}: missing {snippet}");
+        }
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
@@ -1156,11 +1159,14 @@ fn loopback_is_explicit_and_owner_only() {
 fn saved_routes_are_owner_only_even_without_a_handle() {
     let w = World::new();
     let help = w.ok(PLAIN, &["remote", "--help"]);
-    for command in ["remote save", "remote check --via", "remote forget", "--via NAME", "--repeat", "prepare --again"] {
+    for command in ["remote login [ORIGIN]", "remote logout", "remote share --verified", "remote save", "remote check --via", "remote forget", "--via NAME", "--repeat", "prepare --again"] {
         assert!(help.contains(command), "missing {command} in remote help");
     }
     for args in [
         &["remote", "save", "desk", "--loopback", "/tmp"][..],
+        &["remote", "login"],
+        &["remote", "login", "https://pair.example"],
+        &["remote", "logout"],
         &["remote", "save", "desk", "--forwarded", "/tmp", "42000"],
         &["remote", "check", "--via", "desk"],
         &["remote", "forget", "desk"],
@@ -1187,6 +1193,7 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
     let dir = w.home.join(".config/pair");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("links.json"), "broken synthetic profile").unwrap();
+    fs::write(dir.join("login.json"), "broken synthetic login").unwrap();
     assert_ne!(w.run(CLAUDE, &["remote", "share"]).code, 0);
     w.pair(CLAUDE, CODEX);
     w.ok(CLAUDE, &["say", "local only"]);
@@ -1218,7 +1225,7 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     fs::create_dir_all(&dir).unwrap();
     let config = dir.join("links.json");
     fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
-    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     let key = "A".repeat(43);
     let url = format!("{origin}/join/{key}#9999999999999.{key}");
     let inspect = |text: &str| {
@@ -1232,6 +1239,7 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     };
     let (success, out) = inspect(&format!("{url}\n"));
     assert!(success && out.contains("checked offline"));
+    assert!(out.contains("Not signed in. You would join as an unverified Guest."));
     // The link's page names the version its relay expects. This is what to compare it with.
     assert!(out.contains(concat!("This is pair ", env!("CARGO_PKG_VERSION"), "\n")));
     let mut expired = w.command(CLAUDE, &["remote", "connect", "--confirm"])
@@ -1256,5 +1264,28 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     // A profile that can only join says what starting needs, and leaves nothing behind.
     let share = w.run(CLAUDE, &["remote", "share"]);
     assert!(share.code != 0 && share.err.contains("Starting needs a starter profile from whoever runs the relay"));
+    // A valid login takes precedence even with a broken grant. A bad login
+    // must never fall back to an unverified join or disclose its contents.
+    let login = dir.join("login.json");
+    let save = |origin: &str, user: &str, token: &str| {
+        fs::write(&login, serde_json::json!({"origin":origin,"user":user,"token":token}).to_string()).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    fs::write(&config, "broken").unwrap();
+    save(origin, "sam", &key);
+    let (success, out) = inspect(&url);
+    assert!(success && out.contains("You are signed in as @sam. The starter will see that."));
+    assert!(!out.contains("unverified Guest"));
+    fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
+    save(origin, "sam\n", &key);
+    assert!(!inspect(&url).0);
+    save(origin, "sam", &format!("{key}\n"));
+    assert!(!inspect(&url).0);
+    let other = if origin == "https://elsewhere.example" { "https://pair.example" } else { "https://elsewhere.example" };
+    save(other, "sam", &key);
+    assert!(!inspect(&url).0);
+    if option_env!("PAIR_LINK_ORIGIN").is_some() {
+        assert!(!inspect(&url.replace(origin, other)).0);
+    }
     assert!(!w.state().join("links").exists());
 }

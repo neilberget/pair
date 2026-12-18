@@ -26,6 +26,39 @@ fn terminal() -> (File, File) {
 }
 
 #[test]
+fn owner_login_checks_the_origin_before_contacting_a_relay() {
+    let w = World::new();
+    let (_master, slave) = terminal();
+    let invoke = |args: &[&str]| {
+        w.command(PLAIN, args)
+            .stdin(slave.try_clone().unwrap())
+            .output()
+            .unwrap()
+    };
+    let mut origins = vec!["http://pair.example", "https://pair.example/join/"];
+    if let Some(pin) = option_env!("PAIR_LINK_ORIGIN") {
+        origins.push(if pin == "https://other.example" {
+            "https://pair.example"
+        } else {
+            "https://other.example"
+        });
+    } else {
+        let missing = invoke(&["remote", "login"]);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("login ORIGIN"));
+    }
+    for origin in origins {
+        let result = invoke(&["remote", "login", origin]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid or mismatched"));
+    }
+    let logout = invoke(&["remote", "logout"]);
+    assert!(logout.status.success());
+    assert_eq!(logout.stdout, b"Not signed in.\n");
+    assert!(!w.home.join(".config/pair").exists());
+}
+
+#[test]
 fn only_an_owner_terminal_can_clean_old_links_even_without_the_original_profile() {
     let w = World::new();
     let dir = w.state().join("links");
@@ -571,3 +604,7 @@ fn cannot_redirect_a_prepared_push_or_use_a_shared_socket_directory() {
 
 #[path = "loopback.rs"]
 mod loopback;
+
+#[cfg(all(debug_assertions, feature = "link-local-tests"))]
+#[path = "login.rs"]
+mod login;

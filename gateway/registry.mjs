@@ -12,6 +12,9 @@ const issue = () => randomBytes(32).toString('base64url')
 // Kept as hex text, so a stored link survives a JSON round trip.
 const bearer = token => digest('Bearer ' + token).toString('hex')
 const reply = (status, payload) => ({ status, payload })
+// What a room says of who signed in. Absent from a room where nobody did
+// and nothing asked for it, so such a room reads as it always has.
+const signed = ({ users, verifiedOnly }) => ({ ...(users && { users }), ...(verifiedOnly && { verifiedOnly }) })
 const fail = (status, error) => reply(status, { error })
 
 function matches(stored, offered) {
@@ -75,8 +78,11 @@ export function createRegistry({
   // `id` is null for invite. `authorization` is the whole header value,
   // "Bearer " included, or undefined when the request had none. A caller
   // that saw the header more than once passes a string that cannot match,
-  // such as the empty one: present, and wrong.
-  function transact(id, action, body, authorization) {
+  // such as the empty one: present, and wrong. `user` is a name the caller
+  // has verified for this request by its own means, or nothing. It is
+  // never read from a body: an invite's becomes the starter and a join's
+  // the guest.
+  function transact(id, action, body, authorization, user) {
     if (!ACTIONS.has(action)) return fail(404, 'Unknown endpoint')
     const at = now()
     const link = lookup(id, at)
@@ -88,16 +94,21 @@ export function createRegistry({
 
     if (action === 'invite') {
       if (!matches(creator, offered)) return denied()
-      if (!fields(body, 'id') || !key(body.id)) return invalid()
+      // `verified: true` lets only a guest with a verified name ask to join.
+      const only = fields(body, 'id', 'verified') && body.verified === true
+      if ((!only && !fields(body, 'id')) || !key(body.id)) return invalid()
       if (links.has(body.id)) return conflict()
       if (links.size >= MAX_LINKS) return fail(503, 'Invitation limit reached')
       const token = issue()
       const expires = at + ttlMs
-      links.set(body.id, {
+      const link = {
         phase: 'open', expires, starter: bearer(token), guest: null, guestAuth: null, messages: [],
         guestProof: null, starterProof: null,
-      })
-      return reply(201, { token, phase: 'open', expires })
+        ...((user || only) && { users: { starter: user ?? null, guest: null } }),
+        ...(only && { verifiedOnly: true }),
+      }
+      links.set(body.id, link)
+      return reply(201, { token, phase: 'open', expires, ...signed(link) })
     }
 
     if (!link) return fail(404, 'Invitation unavailable')
@@ -108,12 +119,16 @@ export function createRegistry({
           typeof body.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(body.name)) {
         return invalid()
       }
+      // Refused with the request slot still free, so the guest can sign in and ask again.
+      if (link.verifiedOnly && !user) return fail(403, 'Sign-in required')
       const token = issue()
-      links.set(id, {
+      const pending = {
         ...link, phase: 'pending', guest: { name: body.name, key: body.key },
         guestAuth: bearer(token), guestProof: body.proof,
-      })
-      return reply(200, { token, phase: 'pending', expires: link.expires })
+        ...(user && { users: { starter: link.users?.starter ?? null, guest: user } }),
+      }
+      links.set(id, pending)
+      return reply(200, { token, phase: 'pending', expires: link.expires, ...signed(pending) })
     }
 
     const starter = matches(link.starter, offered)
@@ -121,7 +136,7 @@ export function createRegistry({
     if (!starter && !isGuest) return denied()
     if (action === 'status') {
       const { phase, expires, guest, guestProof, starterProof, messages, read = {} } = link
-      return reply(200, { phase, expires, guest, guestProof, starterProof, messages, read })
+      return reply(200, { phase, expires, guest, guestProof, starterProof, messages, read, ...signed(link) })
     }
     if (action === 'end') {
       if (!fields(body)) return invalid()

@@ -352,6 +352,20 @@ test('malformed, oversized and browser requests are refused without taking the s
   assert.equal((await ok(v2(id + '/join', grant, peer))).phase, 'pending')
 })
 
+test('alone, the relay knows nobody by name and says nothing of names', async () => {
+  const { v2, invite } = client()
+  const id = key()
+  // Nobody could ever join a room for signed-in guests, and no token creates one.
+  await refused(v2('invite', 'signed-in-ana', { id }), 401)
+  await refused(v2('invite', client().creator, { id, verified: true }), 400)
+  const { token, grant } = await ok(invite(id), 201)
+  // A token shown by a guest is neither checked nor kept.
+  const joined = await ok(v2(id + '/join', grant, candidate('Guest'), { 'Pair-Identity': 'signed-in-ben' }))
+  assert.deepEqual(Object.keys(joined), ['token', 'phase', 'expires'])
+  const status = await ok(v2(id, token))
+  assert.equal('users' in status || 'verifiedOnly' in status, false)
+})
+
 test('a link that outlives its room no longer joins', async t => {
   const { mf, origin, credential, close } = await fixture({}, { entry: new URL('./expiry.fixture.mjs', import.meta.url) })
   t.after(close)

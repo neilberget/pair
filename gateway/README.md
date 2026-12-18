@@ -96,6 +96,7 @@ export default {
 - **Metadata only.** An event carries the room's ID, the time, the phase
   before and after, the message count, the expiry, the subject of the
   creation grant on an invite and the guest's unverified name on a join.
+  In a room where a side signed in, it also carries `users`, as below.
   No ciphertext, key, proof, token or credential is ever in one.
 - **Order.** Events from one room can reach a slow host out of order.
   Each carries the whole count and phase, so write them so that an older
@@ -106,12 +107,69 @@ export default {
   the binding and has made its own decision. The observer hears of it as an
   end by `host`.
 
+### Signing users in
+
+By itself the relay knows nobody by name: a creation grant carries an
+operator's label, and a guest is whoever holds the link. A host that has
+user accounts can vouch for both sides. It gives `relay` one function:
+
+```js
+const answer = await relay(request, env, {
+  // Whose sign-in token is this? { user: 'sam' }, or null if unknown or revoked.
+  authenticate: token => lookUp(env, token),
+})
+```
+
+- **Starting.** A signed-in client sends its token as the bearer of
+  `POST /v2/invite`, in place of a creation grant. The relay asks
+  `authenticate` and makes the room for that user. A token it does not
+  know is a 401. Creation grants keep working beside this.
+- **Joining.** A signed-in guest sends the join grant as before and adds
+  its token in a `Pair-Identity` header. A guest who sends none joins
+  unnamed, as before. A token that is shown and not known is a 403, never
+  a quiet unnamed join.
+- **Signed-in guests only.** An invite body of `{ "id": ..., "verified": true }`
+  makes a room that refuses a join without a known token, with a 403 and
+  `Sign-in required`. The refusal leaves the room's one request free, so
+  the guest can sign in and ask again.
+- **What both sides are told.** The answers to invite, join and status
+  carry `users: { starter, guest }`, each a name or null, and
+  `verifiedOnly: true` for such a room. Events carry the same `users`. A
+  room where nobody signed in has neither field.
+- **What it proves.** The host says that the request which brought a
+  room's key also brought that user's token. The clients show it as the
+  relay's word, since that is what it is. Messages stay sealed between the
+  two keys either way.
+- **Revoking.** `authenticate` is asked on every invite and every join and
+  nothing is cached, so a token the host stops answering for cannot start
+  or join another room. Rooms already open run out their time, or the host
+  closes them.
+- **The token itself** is the host's: 1 to 128 of `A-Z a-z 0-9 . _ -`. The
+  relay passes it to `authenticate` and keeps no copy. A name is 1 to 32 of
+  the same characters, starting with a letter or digit.
+
+`pair remote login` gets a token with the device flow of RFC 8628, sent
+as JSON, on three paths of the same origin that the host answers itself:
+
+| Request | Answer |
+| --- | --- |
+| `POST /oauth/device` `{ "label": "sam-laptop" }` | `{ device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }` |
+| `POST /oauth/token` `{ "device_code": ... }` | 200 `{ access_token, user }`, or 400 `{ error }` with `authorization_pending`, `slow_down`, `access_denied` or `expired_token` |
+| `POST /oauth/revoke` `{ "token": ... }` | 200, whether or not the token was known |
+
+The user opens `verification_uri` in a browser, signs in to the host and
+approves the code the terminal shows. A host without these paths has no
+sign-in, and its starters use creation grants.
+
 ## How the native flow works
 
-1. An explicit `pair remote share` uses a signed starter credential. The
+1. An explicit `pair remote share` uses a signed starter credential, or
+   the token from `pair remote login` on a relay that signs users in. The
    CLI generates a fresh key and prints one line to send, holding a URL that
    expires in ten minutes. Pass the whole line privately. Anyone with it can take the single
    request slot. If that happens, end the link and start over.
+   `pair remote share --verified` makes a link that only a signed-in guest
+   can use.
 2. The guest pastes that line into their own agent. If `pair remote inspect`
    is available, the agent gives it the original URL on stdin. It checks the
    independently trusted origin, shape and apparent expiry offline. Only
@@ -121,8 +179,12 @@ export default {
    page explains how to install or update from GitHub, verify the new
    version with `pair --version`, run `pair setup` with approval and check
    the link with the new Pair.
+   The offline check also says which name the starter would see, or that
+   the guest would join unverified.
    After the guest agrees, the agent passes the same URL on standard input
    to `pair remote connect --confirm`. It keeps the returned local handle.
+   A guest refused for want of a sign-in has used nothing up: the link
+   still takes them once their owner has signed in.
    If the join response is lost, the request may be pending without a
    usable guest token. Ask the starter to close it and share a new link.
 3. The starter gets one fixed notice through its queue or the printed
@@ -136,7 +198,10 @@ export default {
    `pair remote status HANDLE`. The starter agent confirms the expected
    test with its user and uses the current request fingerprint in
    `pair remote accept HANDLE REQUEST --confirm`. The fingerprint identifies
-   a particular request. It cannot identify the person. Pending status
+   a particular request. It cannot identify the person. Status names a
+   signed-in guest as `@name · signed in to` the relay's host, which is
+   the relay's word for whose token came with the request, and any other
+   guest as unverified. The guest is shown the starter the same way. Pending status
    shows how much time remains on the original invitation. Watch and
    wait retry temporary errors with increasing delays up to eight seconds
    within the existing polling window.
@@ -205,6 +270,13 @@ The starter also needs a `creator` field from the operator. The profile
 must match any compiled pin. Never put the operator file, management
 token or a real profile in a checkout, release or invitation.
 
+On a relay that signs users in, `pair remote login` replaces the
+`creator` field. The owner runs it in a terminal of their own, never an
+agent, and approves the code it shows in a browser. The token is kept in
+`~/.config/pair/login.json`, mode 0600, with the origin it belongs to,
+and goes to that origin only. It comes before `links.json` when both are
+there. `pair remote logout` removes it and asks the relay to revoke it.
+
 The operator issues a starter's `creator` value with `mintCreator` from
 `grants.mjs`, as shown under "Host it yourself" above. Creation credentials
 have a subject and a maximum lifetime of 30 days. A subject is an operator
@@ -227,9 +299,12 @@ never contacts the service. An access refusal gives no proof of closure.
 
 This is an unaudited synthetic pilot. The relay sees metadata including
 public keys, timing, aliases and message sizes. Users still need an
-independently trusted installation. No per-subject revocation or global
-room quota is implemented. A holder can create rooms until its credential
-expires. Rotating the signing key invalidates all grants and participant
-tokens. Client agents retain their normal tools and history. Do not use
-real guest traffic or confidential text. User authentication, distribution,
-guest isolation, abuse controls and protocol review are still open.
+independently trusted installation. No global room quota is implemented.
+A creation grant cannot be revoked by itself: its holder can create rooms
+until it expires, and rotating the signing key invalidates all grants and
+participant tokens. A sign-in token can be revoked, by the host that
+issued it. A name a host vouches for is that host's claim, with no proof
+inside the encrypted session, and this relay alone has no accounts at all.
+Client agents retain their normal tools and history. Do not use
+real guest traffic or confidential text. Distribution, guest isolation,
+abuse controls and protocol review are still open.
