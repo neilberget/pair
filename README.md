@@ -41,7 +41,7 @@ pair setup
 `pair setup claude codex` does only those agents.
 </details>
 
-**Update:** paste the same text again. **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
+**Update:** ask an agent to "update pair to the latest", or paste the same text again. **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
 
 ### What setup changes
 
