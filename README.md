@@ -122,12 +122,14 @@ the same computer.
    after `#`. The link allows one request for ten minutes. Anyone with
    it can use that request. If nobody used it in time, ask your agent
    for a fresh link: `pair remote share --again HANDLE` replaces the old one.
-3. Your partner pastes the line into their own coding agent. It reads
-   the steps on the link's page. The first time, or when the page names
-   a newer version than theirs, it installs Pair from this project's
-   GitHub release and runs `pair setup`, saying what it does and waiting
-   for their OK. Then it checks the link offline with
-   `pair remote inspect` and asks before `pair remote connect --confirm`.
+3. Your partner pastes the line into their own coding agent. When available,
+   `pair remote inspect` checks the link offline and reports the installed
+   version. The agent compares it with the minimum on the link's page.
+   If Pair is missing or too old, the agent follows the page to install
+   or update from this project's GitHub release, verifies the new version
+   with `pair --version` and waits for their OK before `pair setup`. It
+   then checks the link with the new Pair. Either way, the agent asks
+   before `pair remote connect --confirm`.
    Reading the page joins nothing, and the page never sees the part of
    the link after `#`.
 4. You get a request. Only approve if you expect it. Your agent uses

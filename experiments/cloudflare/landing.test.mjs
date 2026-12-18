@@ -23,19 +23,33 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   assert.ok(!html.includes(key))
   assert.match(html, /coding agent/)
   assert.doesNotMatch(html, /<(script|form|iframe|img|link|a\s)|onload=/i)
-  // An agent that fetches as a browser gets the same steps, as text and never as a link.
-  assert.ok(html.includes(installer) && html.includes('pair remote connect --confirm'))
   const [_, css] = /<style>([^<]+)<\/style>/.exec(html)
   const hash = createHash('sha256').update(css).digest('base64')
   assert.ok(browser.headers.get('Content-Security-Policy').includes("'sha256-" + hash + "'"))
   const plain = await get('*/*')
   assert.match(plain.headers.get('Content-Type'), /text\/plain/)
   const text = await plain.text()
-  for (const step of ['pair --version', version, installer, 'pair setup --dry-run', 'pair remote inspect',
-    'pair remote connect --confirm', 'pair remote end HANDLE']) assert.ok(text.includes(step), step)
-  // Someone with an older Pair is sent through the same steps as someone with none.
-  for (const update of ['prints an older version', 'It replaces an older Pair where that one is',
-    'add or change', 'After an update, join by the steps on this page']) assert.ok(text.includes(update), update)
+  // An agent that fetches as a browser gets exactly the same steps, as text.
+  const escaped = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  assert.equal(/<pre>([^<]+)<\/pre>/.exec(html)[1], escaped)
+  const [check, install, join] = text.split(/^[23]\. /m)
+  assert.match(check, /already ran pair remote inspect on this link, reuse that result/)
+  assert.match(check, /standard input to pair remote inspect/)
+  assert.doesNotMatch(check, /pair remote --help/)
+  assert.match(check, /Pair is missing or doesn't recognize remote inspect, go to step 2/)
+  assert.match(check, /For any other failure, including a rejected link, stop/)
+  assert.ok(check.includes('"This is pair ..."') && check.includes(`For ${version} or later, go straight to step 3`))
+  assert.match(check, /older version, or a successful check with no version, go to step 2/)
+  // Only the newly installed binary needs a separate version check.
+  assert.equal(text.match(/pair --version/g)?.length, 1)
+  for (const update of [installer, 'It replaces an older Pair where that one is',
+    `pair --version now prints pair ${version}`, 'pair setup --dry-run', 'Wait for their OK',
+    'Check the link with the new Pair', 'After an update, join by the steps on this page']) {
+    assert.ok(install.includes(update), update)
+  }
+  assert.doesNotMatch(join, /pair remote inspect/)
+  assert.match(join, /Ask your user once.*\n.*After a yes, .*pair remote connect --confirm/)
+  assert.ok(join.includes('pair remote end HANDLE'))
   // The only addresses are the project and the installer of the release this checkout builds.
   assert.deepEqual(text.match(/https?:[^\s]+/g), ['https://github.com/neilberget/pair', installer])
   assert.doesNotMatch(text, /curl|sudo [a-z]|\| *sh/i)

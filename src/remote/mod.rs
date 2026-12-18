@@ -27,7 +27,7 @@ const HELP: &str = "\
 Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote share                 create one expiring link
   pair remote share --again HANDLE  replace a link that expired or went unused with a fresh one
-  pair remote inspect               check a link on stdin offline
+  pair remote inspect               check a link on stdin offline and show the installed Pair version
   pair remote connect --confirm     request access using that link on stdin
   pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
   pair remote watch HANDLE --once   the same, ending after the first such line

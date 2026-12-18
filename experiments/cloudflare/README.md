@@ -141,12 +141,15 @@ about arbitrary text, other operating systems or another person's identity.
    CLI generates a fresh key and prints one line to send, holding a URL that
    expires in ten minutes. Pass the whole line privately. Anyone with it can take the single
    request slot. If that happens, end the link and start over.
-2. The guest pastes that line into their own agent. Without Pair, the agent
-   reads the page at the URL. It lists the steps to install this release
-   from GitHub, run `pair setup` and join. The agent explains each step.
-   The guest agent passes the original URL on standard input to
-   `pair remote inspect`. This checks the independently trusted origin,
-   shape and apparent expiry offline. Only the service can verify the grant.
+2. The guest pastes that line into their own agent. If `pair remote inspect`
+   is available, the agent gives it the original URL on stdin. It checks the
+   independently trusted origin, shape and apparent expiry offline. Only
+   the service can verify the grant. The agent compares the version from
+   that check with the minimum on the link's page, fetched without the
+   fragment. If Pair is missing, too old or reports no version, the
+   page explains how to install or update from GitHub, verify the new
+   version with `pair --version`, run `pair setup` with approval and check
+   the link with the new Pair.
    After the guest agrees, the agent passes the same URL on standard input
    to `pair remote connect --confirm`. It keeps the returned local handle.
    If the join response is lost, the request may be pending without a

@@ -728,6 +728,15 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
+        let (_, guest) = skill.split_once("**I got a link.**").unwrap();
+        let (guest, _) = guest.split_once("**A request arrives.**").unwrap();
+        assert!(!guest.contains("pair remote --help"));
+        assert!(guest.contains("standard input to `pair remote inspect`"));
+        assert!(guest.contains("Pair is missing or doesn't recognize `remote inspect`"));
+        assert!(guest.contains("For any other failure, stop"));
+        assert!(guest.contains("`This is pair ...` line from `inspect`"));
+        assert!(guest.contains("same or newer, skip `pair --version`"));
+        assert!(guest.contains("Verify the new Pair with `pair --version`"));
     }
     let codex = w.read(".codex/rules/pair.rules");
     assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
@@ -1057,6 +1066,7 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
 fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     let w = World::new();
     let help = w.ok(CLAUDE, &["remote", "--help"]);
+    assert!(help.contains("show the installed Pair version"));
     assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
     assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
     assert!(help.contains("pair remote send HANDLE <<'PAIR'"));
