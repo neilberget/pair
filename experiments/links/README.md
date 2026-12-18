@@ -192,8 +192,9 @@ the guest label, timing and ciphertext lengths.
 
 ## Limits and tests
 
-The [private relay pilot](../cloudflare/README.md) reuses the registry and
-channel code in a separate synthetic driver. The CLI here still accepts
+The [Pair gateway](../../gateway/README.md) holds the registry this broker
+shares with the deployed relay, and its [drivers](../cloudflare/README.md)
+reuse the channel code here. The CLI here still accepts
 only numeric IPv4 loopback links. This unaudited local demo has no hosted
 mode, account login, verified human identity, replay protection across
 restarts, tool isolation, persistent delivery or reconnect support.

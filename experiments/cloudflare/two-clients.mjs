@@ -9,8 +9,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { key } from '../links/registry.mjs'
-import { mintCreator } from './grants.mjs'
+import { key } from '../../gateway/registry.mjs'
+import { mintCreator } from '../../gateway/grants.mjs'
 
 const hosted = origin => typeof origin === 'string' &&
   /^https:\/\/pair-pilot\.[a-z0-9-]+\.workers\.dev$/.test(origin)
@@ -22,10 +22,7 @@ export function operator(file) {
     if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600 ||
         stat.size > 4096) throw new Error()
     const env = JSON.parse(readFileSync(fd, 'utf8'))
-    if (!hosted(env.PILOT_ORIGIN) || !key(env.STARTER_CREDENTIAL) || !key(env.PILOT_ACCESS) ||
-        env.STARTER_CREDENTIAL === env.PILOT_ACCESS || !/^[0-9a-f]{64}$/.test(env.CLIENT_DIGEST)) {
-      throw new Error()
-    }
+    if (!hosted(env.PILOT_ORIGIN) || !key(env.STARTER_CREDENTIAL)) throw new Error()
     return env
   } finally {
     closeSync(fd)

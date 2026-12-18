@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { mintCreator } from './grants.mjs'
+import { mintCreator } from '../../gateway/grants.mjs'
 import { home, invoke, operator } from './two-clients.mjs'
 
 const policy = fileURLToPath(new URL('./discuss.sb', import.meta.url))

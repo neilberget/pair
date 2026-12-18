@@ -99,7 +99,9 @@ before(async () => { relay = await fixture() })
 after(() => relay?.close())
 
 function client() {
-  const { mf, origin, credential, access } = relay
+  const { mf, origin, credential } = relay
+  // A second secret the relay has never seen, such as an operator might hold elsewhere.
+  const access = key()
   const env = { STARTER_CREDENTIAL: credential, PILOT_ORIGIN: origin }
   const request = (path, init = {}, host = origin) =>
     mf.dispatchFetch(host + path, { ...init, redirect: 'manual' })
@@ -199,7 +201,7 @@ test('only a current creation grant for this pilot can create a room', async () 
     mintCreator({ ...env, STARTER_CREDENTIAL: access }, 'test-starter', now + DAY),
     mintJoin(env, id, now + 600000), wrapToken(env, id, 'starter', key()),
   ]) await refused(v2('invite', bearer, { id }), 401)
-  // The pilot header adds nothing here, and a grant is no use on /api.
+  // No other header adds anything, and nothing is served under /api.
   await refused(v2('invite', credential, { id }, { 'X-Pair-Pilot': access }), 401)
   await refused(v2('invite', undefined, { id }, { 'X-Pair-Pilot': access }), 401)
   await refused(v2('invite', undefined, { id }, { Authorization: 'Bearer ' + creator + ', Bearer ' + creator }), 401)
@@ -207,13 +209,13 @@ test('only a current creation grant for this pilot can create a room', async () 
   const pilot = { 'X-Pair-Pilot': access, 'Content-Type': 'application/json' }
   await refused(request('/api/invite', {
     method: 'POST', headers: { ...pilot, Authorization: 'Bearer ' + creator }, body: JSON.stringify({ id }),
-  }), 401)
+  }), 404)
 
   const { token } = await ok(invite(id), 201)
   // The same grant makes another room, but never the same one twice.
   await refused(invite(id), 409)
   await ok(v2('invite', mintCreator(env, 'someone-else', now + DAY), { id: key() }), 201)
-  // A /v2 room cannot be found or used through /api, even by the operator.
+  // Nor can a room be reached any other way than under /v2.
   const raw = token.split('.')[0]
   for (const bearer of [raw, token]) {
     await refused(request('/api/' + id, { headers: { ...pilot, Authorization: 'Bearer ' + bearer } }), 404)
@@ -351,7 +353,7 @@ test('malformed, oversized and browser requests are refused without taking the s
 })
 
 test('a link that outlives its room no longer joins', async t => {
-  const { mf, origin, credential, close } = await fixture({}, { inspectExpiry: true })
+  const { mf, origin, credential, close } = await fixture({}, { entry: new URL('./expiry.fixture.mjs', import.meta.url) })
   t.after(close)
   const env = { STARTER_CREDENTIAL: credential, PILOT_ORIGIN: origin }
   const call = (path, bearer, body) => mf.dispatchFetch(origin + path, {

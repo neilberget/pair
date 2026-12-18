@@ -182,5 +182,15 @@ export function createRegistry({
   // guard, with no request needed. Returns when to run next, or null.
   const sweep = () => expire(now())
 
-  return { transact, inspect, findOpen, sweep }
+  // For whoever runs the relay, never for a request: no credential is
+  // checked. Ends a link in any phase as `end` does, and says whether
+  // there was one to end.
+  function close(id) {
+    const at = now()
+    if (!lookup(id, at)) return false
+    retire(id, at)
+    return true
+  }
+
+  return { transact, inspect, findOpen, sweep, close }
 }

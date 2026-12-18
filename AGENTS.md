@@ -30,7 +30,8 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   `bridge/repeat.rs` waits for another task in the same owner terminals.
   Only a fresh invitation, private verification and both approvals can connect it.
 - `src/remote/links.rs` and `src/remote/links/`: opt-in, synthetic one-link
-  pilot. `experiments/cloudflare/` hosts its Worker and two-client fixture.
+  pilot. `gateway/` is its deployable Cloudflare Worker, and
+  `experiments/cloudflare/` has the two-client drivers and rehearsals.
   Keep this separate from the SSH bridge, ordinary local commands and
   setup permissions. Only share synthetic pilot URLs in the test flow.
   Never paste a `pair1.` invitation, a verification code or credentials.
@@ -38,6 +39,12 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   temporary home. The optional `experiments/cloudflare/discuss.sh`
   rehearsal runs a child sandbox check before two on-device model turns.
   Keep all operator credentials and Pair commands in the supervisor.
+- `gateway/`: the link pilot's relay, deployable by itself. `gateway.mjs` is
+  also a module a host Worker mounts: it subclasses `PairRoom` to observe
+  rooms and calls `closeRoom`. `gateway.d.mts` is that contract and
+  `host.test.mjs` tests it. Events are metadata only. Never add a message,
+  key, proof or token to one. Research code stays in `experiments/`, and
+  the gateway imports nothing from there.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.

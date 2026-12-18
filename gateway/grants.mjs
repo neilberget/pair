@@ -6,7 +6,7 @@
 // node:buffer are imported, so the Worker and Node share this file.
 import { Buffer } from 'node:buffer'
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import { key } from '../links/registry.mjs'
+import { key } from './registry.mjs'
 
 export const MAX_CREATOR_MS = 30 * 24 * 60 * 60 * 1000
 const SUBJECT = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/

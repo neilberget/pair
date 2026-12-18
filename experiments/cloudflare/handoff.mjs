@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runSide } from './handoff-side.mjs'
-import { mintCreator } from './grants.mjs'
+import { mintCreator } from '../../gateway/grants.mjs'
 import { home, invoke, LinkClosed } from './two-clients.mjs'
 import { reviewer, turn, dialog } from './discuss.mjs'
 

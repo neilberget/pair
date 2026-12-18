@@ -1,0 +1,156 @@
+// The relay as a module. worker.mjs deploys it by itself. A host Worker can
+// mount it instead: it exports a subclass of PairRoom bound as ROOMS, passes
+// requests to relay() and ends a room with closeRoom(). README.md has both.
+// Never serve code, return a private key, or log a URL, header or message.
+import { DurableObject } from 'cloudflare:workers'
+import { common, here, readBody, refuse } from './http.mjs'
+import { preview } from './landing.mjs'
+import { createRegistry, key } from './registry.mjs'
+import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './grants.mjs'
+
+const first = links => links.entries().next().value ?? []
+// The prefix keeps these rooms apart from any a wrapper derives another way.
+const named = (env, id) => env.ROOMS.getByName('v2:' + id)
+
+// What a host is told about one change: which room, when and how much.
+// Never what was said: no box, key, proof, token or credential is copied.
+function describe(room, before, after, { action, done, subject, actor }, at) {
+  if (!after || after === before) return null
+  // A retired ID that has since been forgotten counts as no room at all.
+  const prior = before?.phase === 'ended' ? undefined : before
+  const messages = (after.messages ?? prior?.messages ?? []).length
+  const event = { room, at, phase: after.phase, was: prior?.phase ?? null, messages }
+  if (after.phase === 'ended') {
+    if (!prior) return null
+    const by = !done ? 'expiry' : action === 'close' ? 'host' : actor
+    return { ...event, type: 'end', by, at: by === 'expiry' ? Math.min(at, prior.expires) : at }
+  }
+  event.expires = after.expires
+  if (!prior) return { ...event, type: 'invite', subject }
+  if (after.phase === 'pending' && prior.phase === 'open') return { ...event, type: 'join', guest: after.guest.name }
+  if (after.phase === 'connected' && prior.phase === 'pending') return { ...event, type: 'accept' }
+  return messages > prior.messages.length ? { ...event, type: 'send' } : null
+}
+
+// Each invitation has one SQLite-backed object. Store the room only after
+// reading the entire request. No awaits between reading state and updating it.
+export class PairRoom extends DurableObject {
+  // For a host to override. Called once for each invite, join, accept, send
+  // and end, after the change is stored, also when a room ends by the clock
+  // with no request. What it throws is dropped: it cannot fail the relay.
+  observe(_event) {}
+
+  // `subject` and `actor` only label the event. Neither is checked or stored.
+  async perform({ action, id, body, authorization, subject, actor }) {
+    const storage = this.ctx.storage
+    const links = storage.kv.get('room') ?? new Map()
+    const [held, before] = first(links)
+    const registry = createRegistry({ credential: this.env.STARTER_CREDENTIAL, links })
+    // Even if the alarm is delayed, a request can never revive an expired room.
+    registry.sweep()
+    let result
+    if (action === 'close') {
+      result = { status: registry.close(held) ? 200 : 404, payload: null }
+    } else if (action !== 'alarm') {
+      result = registry.transact(id, action, body, authorization)
+    }
+    const [room, after] = first(links)
+    if (after !== before) {
+      if (after) storage.kv.put('room', links)
+      else storage.kv.delete('room')
+    }
+    if (after && (action === 'alarm' || after.expires !== before?.expires)) {
+      await storage.setAlarm(after.expires)
+    }
+    const done = result?.status >= 200 && result.status < 300
+    const event = describe(room, before, after, { action, done, subject, actor }, Date.now())
+    if (event) {
+      try { await this.observe(event) } catch {}
+    }
+    return result
+  }
+
+  // For the host alone, through closeRoom. No credential is involved.
+  async close() {
+    return (await this.perform({ action: 'close' })).status === 200
+  }
+
+  async alarm() {
+    await this.perform({ action: 'alarm' })
+  }
+}
+
+// Two independent clients, and no shared pilot secret. Each caller holds
+// a signed grant for one thing: creating rooms, one join, or one side of one
+// room. All of them are checked here, before a room's storage is reached.
+// The room object keeps the registry's own bearer checks behind this one.
+async function v2(request, env, url) {
+  if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return refuse(403)
+  const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end|read))?)$/.exec(url.pathname)
+  if (!route || (!route[1] && !key(route[2]))) return refuse(404)
+  let id = route[2]
+  const action = route[1] ?? route[3] ?? 'status'
+  const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
+  // What the registry is shown: the starter credential to create a room,
+  // nothing for a join, and otherwise the participant token it issued.
+  let authorization, subject, actor
+  if (action === 'invite') {
+    subject = verifyCreator(env, offered)?.subject
+    if (!subject) return refuse(401)
+    authorization = 'Bearer ' + env.STARTER_CREDENTIAL
+  } else if (action === 'join') {
+    if (!verifyJoin(env, id, offered)) return refuse(401)
+  } else {
+    const held = unwrapToken(env, id, offered)
+    if (!held) return refuse(401)
+    if (action === 'accept' && held.role !== 'starter') return refuse(403)
+    authorization = 'Bearer ' + held.raw
+    actor = held.role
+  }
+  const write = action !== 'status'
+  if (request.method !== (write ? 'POST' : 'GET')) return refuse(405)
+  const body = write ? await readBody(request) : undefined
+  if (body instanceof Response) return body
+  if (action === 'invite') {
+    if (!key(body?.id)) return refuse(400)
+    id = body.id
+  }
+  let { status, payload } = await named(env, id).perform({
+    action, id: action === 'invite' ? null : id, body, authorization, subject, actor,
+  })
+  if (action === 'invite' && status === 201) {
+    payload = {
+      ...payload, token: wrapToken(env, id, 'starter', payload.token),
+      grant: mintJoin(env, id, payload.expires),
+    }
+  } else if (action === 'join' && status === 200) {
+    payload = { ...payload, token: wrapToken(env, id, 'guest', payload.token) }
+  }
+  return Response.json(payload, { status, headers: common })
+}
+
+// The answer to a request under /v2/ or /join/, or null for any other
+// path, which is the host's to answer.
+export async function relay(request, env) {
+  const url = new URL(request.url)
+  const page = url.pathname.startsWith('/join/')
+  if (!page && !url.pathname.startsWith('/v2/')) return null
+  try {
+    if (!key(env.STARTER_CREDENTIAL)) return refuse(503)
+    if (!here(url, env)) return refuse(404)
+    if (!page) return await v2(request, env, url)
+    // Unauthenticated previews never consult storage, even for a real link.
+    if (!key(/^\/join\/([A-Za-z0-9_-]{43})$/.exec(url.pathname)?.[1])) return refuse(404)
+    if (!['GET', 'HEAD'].includes(request.method)) return refuse(405)
+    return preview(request, common)
+  } catch {
+    return refuse(503)
+  }
+}
+
+// For the host alone: ends a room in any phase, as either participant
+// could. True if there was a room to end. Its observer hears of it as an
+// end by "host". Call this only once the host's own checks have passed.
+export async function closeRoom(env, id) {
+  return key(id) && named(env, id).close()
+}

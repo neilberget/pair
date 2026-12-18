@@ -1,8 +1,12 @@
 {
-  "name": "pair-relay-pilot",
+  "name": "pair-gateway",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.19.0" },
+  "exports": {
+    ".": { "types": "./gateway.d.mts", "default": "./gateway.mjs" },
+    "./grants": { "types": "./grants.d.mts", "default": "./grants.mjs" }
+  },
   "scripts": {
     "test": "node --test *.test.mjs",
     "check": "wrangler deploy --dry-run"

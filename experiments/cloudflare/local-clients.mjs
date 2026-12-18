@@ -1,7 +1,7 @@
 // The local demo connects a debug-only loopback transport to a real workerd
 // instance. There are no real credentials, public routes or test bypasses in
 // the Worker. The guest's only configuration is the pinned loopback origin.
-import { withLocalRelay } from './fixture.mjs'
+import { withLocalRelay } from '../../gateway/fixture.mjs'
 import { runDemo } from './two-clients.mjs'
 
 if (process.argv.length !== 3) throw new Error('Provide the local test build of pair')

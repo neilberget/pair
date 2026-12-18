@@ -1,7 +1,7 @@
 // Disposable, single-process invitation broker. The two bearer tokens
 // authorize access to opaque boxes. Only the clients have decryption keys.
-// This file is the HTTP side. The protocol itself is in registry.mjs.
-import { createRegistry, key } from './registry.mjs'
+// This file is the HTTP side. The protocol itself is in the gateway's registry.mjs.
+import { createRegistry, key } from '../../gateway/registry.mjs'
 
 const MAX_BODY = 8192
 const utf8 = new TextDecoder('utf-8', { fatal: true })

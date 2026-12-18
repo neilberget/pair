@@ -186,8 +186,9 @@ unchanged for at least 30 minutes. Check the computer's clock first.
 `pair remote clean-links --confirm` removes eligible records locally.
 This works offline and cannot close a relay session.
 
-See the [pilot tests and provisioning notes](experiments/cloudflare/README.md)
-and `pair remote --help`. Remote commands need separate tool permission.
+See [how the relay works and how to host one](gateway/README.md), the
+[pilot tests](experiments/cloudflare/README.md) and `pair remote --help`.
+Remote commands need separate tool permission.
 In a separate [Mac rehearsal](experiments/cloudflare/README.md#review-a-question-and-reply-on-one-mac)
 you can play both sides, edit a question and reply, or stop before either
 send. It uses two fresh models without tools and a relay on your Mac.

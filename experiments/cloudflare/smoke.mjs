@@ -1,9 +1,9 @@
 // A single synthetic exchange, with independent keys for the two endpoints.
 // No agent, user-provided message, downloaded code or invitation input.
-import { readFileSync, openSync, fstatSync, closeSync, constants } from 'node:fs'
-import { pathToFileURL } from 'node:url'
-import { channel, clientDigest, freshKey, inviteCode } from '../links/client.mjs'
-import { key } from '../links/registry.mjs'
+// It speaks the operator's /api, which only the local wrapper in worker.mjs
+// serves, so it runs from smoke.test.mjs and against nothing deployed.
+import { channel, freshKey, inviteCode } from '../links/client.mjs'
+import { key } from '../../gateway/registry.mjs'
 
 function check(ok, reason) {
   if (!ok) throw new Error(reason)
@@ -66,34 +66,4 @@ export async function smoke({ origin, access, credential, request = fetch }) {
   }
   await api(id, owner, null, 404)
   await api('invite', credential, { id }, 409)
-}
-
-function readOperatorFile(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = fstatSync(fd)
-    check(stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o077) && stat.size < 4096,
-      'Use a private operator file')
-    const cfg = JSON.parse(readFileSync(fd, 'utf8'))
-    check(key(cfg.STARTER_CREDENTIAL) && key(cfg.PILOT_ACCESS) &&
-      cfg.STARTER_CREDENTIAL !== cfg.PILOT_ACCESS && cfg.CLIENT_DIGEST === clientDigest,
-    'Credentials or client build mismatch')
-    check(typeof cfg.PILOT_ORIGIN === 'string' &&
-      /^https:\/\/pair-pilot\.[a-z0-9-]+\.workers\.dev$/.test(cfg.PILOT_ORIGIN), 'Invalid pilot origin')
-    return { origin: cfg.PILOT_ORIGIN, credential: cfg.STARTER_CREDENTIAL, access: cfg.PILOT_ACCESS }
-  } finally {
-    closeSync(fd)
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    check(process.argv.length === 4 && process.argv[2] === '--operator-file', 'Expected --operator-file FILE')
-    await smoke(readOperatorFile(process.argv[3]))
-    console.log('PASS · access checked, invitation used once, both proofs verified, encrypted question and answer, ended and replay refused')
-  } catch (error) {
-    // Do not echo a URL, token, config contents or a server error body.
-    console.error(error.message.startsWith('Unexpected relay status ') ? error.message : 'Pilot smoke test failed')
-    process.exitCode = 1
-  }
 }

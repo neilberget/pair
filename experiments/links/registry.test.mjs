@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import test from 'node:test'
 import { createBroker } from './broker.mjs'
-import { createRegistry, key } from './registry.mjs'
+import { createRegistry, key } from '../../gateway/registry.mjs'
 
 const fresh = () => randomBytes(32).toString('base64url')
 const bearer = token => 'Bearer ' + token
@@ -27,7 +27,7 @@ function fixture(options = {}) {
 }
 
 test('the registry imports only what a Worker also has', () => {
-  const source = readFileSync(new URL('./registry.mjs', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../../gateway/registry.mjs', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/\bfrom\s+'([^']+)'|\bimport\s*\(\s*([^)]*)\)|\brequire\s*\(/g)]
   assert.deepEqual(imports.map(found => found[1]).sort(), ['node:buffer', 'node:crypto'])
 })
@@ -185,6 +185,26 @@ test('sweep retires and then forgets links with no request, and says when to run
   assert.equal(registry.sweep(), null)
   assert.equal(links.size, 0)
   assert.equal(invite().status, 201)
+})
+
+test('the operator can close a link in any phase, once, and its ID stays retired', () => {
+  const { id, clock, links, registry, invite, join } = fixture()
+  assert.equal(registry.close(id), false)
+  const { token } = invite().payload
+  join()
+  clock.at += 10
+  assert.equal(registry.close(id), true)
+  assert.deepEqual(links.get(id), { phase: 'ended', expires: clock.at + 300 })
+  assert.equal(registry.transact(id, 'status', undefined, bearer(token)).status, 404)
+  assert.equal(invite().status, 409)
+  assert.equal(registry.close(id), false)
+  assert.equal(registry.close(fresh()), false)
+  // A link past its time is retired by the clock, not by this.
+  const late = fresh()
+  invite(late)
+  clock.at += 100
+  assert.equal(registry.close(late), false)
+  assert.equal(links.get(late).phase, 'ended')
 })
 
 test('every change reaches a store that records writes and hands out copies', () => {

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { fixture } from './fixture.mjs'
 import { release } from './landing.mjs'
 
-const version = /^version = "(.+)"$/m.exec(readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8'))[1]
+const version = /^version = "(.+)"$/m.exec(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'))[1]
 const installer = 'https://github.com/neilberget/pair/releases/download/v' + version + '/install.sh'
 
 test('the page installs the release this checkout builds', () => assert.equal(release, 'v' + version))
