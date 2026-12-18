@@ -147,17 +147,18 @@ fn messages_go_both_ways() {
     assert!(out.contains(&format!("Start the Monitor tool: command `pair listen --pair {id}`, timeout_ms 1800000")));
     assert!(out.contains("finished, sum up for the user."));
     assert_eq!((mode(&w.state()), mode(&w.state().join(&id))), (0o700, 0o700));
-    w.fails(CLAUDE, &["start", "again"], &format!("this session is already in pair {id}; run `pair end` first"));
+    assert!(out.contains(&format!("pair say --pair {id} --file PATH")));
     w.fails(CLAUDE, &["join", &id], "you started that pair; the other session joins it");
     w.fails(CLAUDE, &["say", "hi"], "nobody has joined yet; you will be told when someone has. Nothing was sent");
 
     let out = w.ok(CODEX, &["join", &id]);
     assert!(out.contains("You are paired with Claude Code,"));
+    assert!(out.contains(&format!("pair say --pair {id} 'TEXT'")));
     assert!(out.contains("finished, Claude Code sums up for the user."));
     assert!(out.ends_with("The task, as Claude Code gave it:\nFix it\n"));
 
     assert_eq!(w.ok(CLAUDE, &["say", "look at", "a.rs"]), "Sent to Codex (1 of 40).\n");
-    assert_eq!(w.read("codex-calls"), "queue\n--thread=thread-1\n--message=[pair: from Claude Code] look at a.rs\n");
+    assert_eq!(w.read("codex-calls"), format!("queue\n--thread=thread-1\n--message=[pair {id}: from Claude Code, message 1] look at a.rs\n"));
 
     let long = format!("naïve “quotes” $HOME `x` {{session}}\n{}", "wörd ".repeat(100));
     fs::write(w.home.join("msg.txt"), &long).unwrap();
@@ -177,13 +178,13 @@ fn messages_go_both_ways() {
     let heard = w.ok(CLAUDE, &["listen", &id]);
     let heard: Vec<&str> = heard.lines().collect();
     assert_eq!(heard.len(), 3, "{heard:?}");
-    assert_eq!(heard[0], "[pair] Codex joined the pair and is ready.");
+    assert_eq!(heard[0], format!("[pair {id}] Codex joined the pair and is ready."));
     let cut: String = long.trim().chars().take(380).collect();
     let cut = cut.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(heard[1], format!("[pair: from Codex, message 2] {cut} ... [cut; read it all with: pair log 2 --pair {id}]"));
-    assert_eq!(heard[2], "[pair] ended");
+    assert_eq!(heard[1], format!("[pair {id}: from Codex, message 2] {cut} ... [cut; read it all with: pair log 2 --pair {id}]"));
+    assert_eq!(heard[2], format!("[pair {id}] ended"));
     // Read once: a restarted watch does not repeat them.
-    assert_eq!(w.ok(CLAUDE, &["listen", "--pair", &id]), "[pair] ended\n");
+    assert_eq!(w.ok(CLAUDE, &["listen", "--pair", &id]), format!("[pair {id}] ended\n"));
     // The log is still there after the end, by ID, from anywhere.
     assert!(w.ok(PLAIN, &["log", "--pair", &id, "1"]).contains("look at a.rs"));
     assert!(w.ok(CODEX, &["log", "--pair", &id, "1"]).contains("look at a.rs"));
@@ -193,6 +194,132 @@ fn messages_go_both_ways() {
     let later = &[("CLAUDE_CODE_SESSION_ID", "claude-2"), ("REX_BLOCK", "block:a")];
     w.fails(later, &["log", "--pair", &id], &refused);
     w.fails(CODEX, &["join", &id], "that pair has ended");
+}
+
+#[test]
+fn concurrent_starts_keep_commands_and_listeners_in_their_pair() {
+    let w = World::new();
+    let (a, b) = thread::scope(|s| {
+        let first = s.spawn(|| started(&w.ok(AGY, &["start", "first task"])));
+        let second = started(&w.ok(AGY, &["start", "second task"]));
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(a, b);
+    let mut ids = [&a, &b];
+    ids.sort();
+    let [first, second] = ids;
+    let ambiguous = format!("multiple active pairs: {first}, {second}. Use --pair ID to choose one");
+    // Waiting for a join still counts. Never default to the most recent pair.
+    w.fails(AGY, &["end"], &ambiguous);
+    assert_eq!(w.ok(AGY, &["status"]).matches("Nobody has joined yet").count(), 2);
+
+    let other = &[("CODEX_THREAD_ID", "thread-2")];
+    w.ok(CODEX, &["join", &a]);
+    w.ok(other, &["join", &b]);
+    for args in [
+        &["say", "wrong pair"][..],
+        &["listen", "--once", "--timeout", "1"],
+        &["log"],
+        &["more"],
+        &["end"],
+    ] {
+        w.fails(AGY, args, &ambiguous);
+    }
+    assert!(w.read("codex-calls").is_empty());
+    let status = w.ok(AGY, &["status"]);
+    assert_eq!(status.matches("0 of 40 messages").count(), 2);
+    assert!(status.contains(&format!("pair {a} in ")) && status.contains(&format!("pair {b} in ")));
+    w.ok(AGY, &["more", "--pair", &a, "5"]);
+    w.ok(AGY, &["say", "--pair", &a, "for one"]);
+    fs::write(w.home.join("msg"), "for two").unwrap();
+    w.ok(AGY, &["say", "--file", "msg", "--pair", &b]);
+    let pushes = w.read("codex-calls");
+    assert!(pushes.contains(&format!("--thread=thread-1\n--message=[pair {a}: from Antigravity, message 1] for one")));
+    assert!(pushes.contains(&format!("--thread=thread-2\n--message=[pair {b}: from Antigravity, message 1] for two")));
+    let status = w.ok(AGY, &["status", "--pair", &a]);
+    assert!(status.contains("1 of 5 messages") && !status.contains(&format!("pair {b} in ")));
+    assert!(w.ok(other, &["status"]).contains("1 of 40 messages"));
+
+    w.ok(CODEX, &["say", "first reply"]);
+    w.ok(other, &["say", "second reply"]);
+    w.fails(AGY, &["listen", &b, "--pair", &a, "--once"], "usage: pair listen [--pair ID] [--once] [--timeout SECONDS]");
+    for (id, expected, unrelated) in [(&a, "first reply", "second reply"), (&b, "second reply", "first reply")] {
+        let heard = w.ok(AGY, &["listen", "--once", "--pair", id, "--timeout", "1"]);
+        assert!(heard.starts_with(&format!("[pair {id}] Codex joined")));
+        assert!(heard.contains(&format!("[pair {id}: from Codex, message 2]\n{expected}")));
+        assert!(heard.ends_with(&format!("pair listen --once --pair {id}\n")));
+        assert!(!heard.contains(unrelated));
+        let log = w.ok(AGY, &["log", "--pair", id]);
+        assert!(log.contains(expected) && !log.contains(unrelated));
+    }
+    w.ok(AGY, &["end", "--pair", &a]);
+    assert!(w.ok(AGY, &["status"]).starts_with(&format!("pair {b} in ")));
+    w.ok(AGY, &["say", "last reply"]);
+    assert!(w.ok(other, &["log"]).contains("last reply"));
+    assert!(!w.ok(AGY, &["log", "--pair", &a]).contains("last reply"));
+    w.ok(AGY, &["end"]);
+    w.fails(AGY, &["status"], "this session is not in a pair (pair start, or pair join ID)");
+}
+
+#[test]
+fn a_new_pair_after_a_session_reset_does_not_hide_the_first() {
+    let w = World::new();
+    let original = w.pair(CLAUDE, GROK);
+    let reset = &[("CLAUDE_CODE_SESSION_ID", "after-clear"), ("REX_BLOCK", "block:a")];
+    let new = w.pair(reset, CODEX);
+    let err = w.run(reset, &["say", "ambiguous"]);
+    assert_eq!(err.code, 1);
+    assert!(err.err.contains(&original) && err.err.contains(&new));
+    assert!(w.ok(CODEX, &["log"]).is_empty());
+    w.ok(reset, &["end", "--pair", &new]);
+    w.ok(reset, &["say", "back to the first"]);
+    assert!(w.ok(GROK, &["log"]).contains("back to the first"));
+}
+
+#[test]
+fn a_worker_can_open_a_helper_beside_its_own_pane() {
+    let w = World::new();
+    let parent = started(&w.ok(CLAUDE, &["start", "--with", "codex"]));
+    w.ok(CODEX, &["join", &parent]);
+    let here = fs::canonicalize(&w.home).unwrap();
+    w.background(&[("block:new", here.to_str().unwrap()), ("block:other", "/elsewhere")]);
+    let child = started(&w.ok(CODEX, &["start", "--with", "grok"]));
+    assert!(w.read("rex-calls").contains("<split><-b><block:new>"));
+    w.ok(GROK, &["join", &child]);
+    w.ok(CLAUDE, &["say", "question"]);
+    w.ok(GROK, &["say", "answer"]);
+    let pushes = w.read("codex-calls");
+    assert!(pushes.contains(&format!("[pair {child}] Grok joined")));
+    assert!(pushes.contains(&format!("[pair {parent}: from Claude Code, message 1] question")));
+    assert!(pushes.contains(&format!("[pair {child}: from Grok, message 1] answer")));
+    w.ok(CODEX, &["say", "--pair", &parent, "report"]);
+    w.ok(CODEX, &["say", "--pair", &child, "follow up"]);
+    assert!(w.ok(CLAUDE, &["log"]).contains("report"));
+    assert!(w.ok(GROK, &["log"]).contains("follow up"));
+    w.ok(CODEX, &["end", "--pair", &child]);
+    assert_eq!(w.ok(CODEX, &["log"]), w.ok(CLAUDE, &["log"]));
+}
+
+#[test]
+fn remote_reservations_and_local_pairs_remain_exclusive() {
+    let w = World::new();
+    let a = w.pair(CLAUDE, GROK);
+    let b = w.pair(CODEX, CLAUDE);
+    for id in [&a, &b] {
+        assert!(w.run(CLAUDE, &["remote", "prepare"]).err.contains("already in pair"));
+        w.ok(CLAUDE, &["end", "--pair", id]);
+    }
+    let prepared = w.ok(CLAUDE, &["remote", "prepare"]);
+    let remote = prepared.split_whitespace().nth(1).unwrap();
+    let waiting = started(&w.ok(GROK, &["start"]));
+    let reserved = format!("this session is reserved for {remote}. Use --pair {remote} on each command");
+    for args in [&["start"][..], &["join", &waiting], &["status"], &["say", "hello"], &["remote", "prepare"]] {
+        w.fails(CLAUDE, args, &reserved);
+    }
+    assert!(w.ok(GROK, &["status"]).contains("Nobody has joined yet"));
+    w.ok(CLAUDE, &["end", "--pair", remote]);
+    w.ok(CLAUDE, &["join", &waiting]);
+    w.ok(CLAUDE, &["start"]);
 }
 
 #[test]
@@ -279,9 +406,9 @@ fn a_partner_messages_are_pushed_to_can_start() {
     let id = started(&out);
     w.fails(CODEX, &["say", "hi"], "nobody has joined yet; you will be told when someone has. Nothing was sent");
     w.ok(CLAUDE, &["join", &id]);
-    assert_eq!(w.read("codex-calls"), "queue\n--thread=thread-1\n--message=[pair] Claude Code joined the pair and is ready.\n");
+    assert_eq!(w.read("codex-calls"), format!("queue\n--thread=thread-1\n--message=[pair {id}] Claude Code joined the pair and is ready.\n"));
     w.ok(CLAUDE, &["say", "hi"]);
-    assert!(w.read("codex-calls").ends_with("--message=[pair: from Claude Code] hi\n"));
+    assert!(w.read("codex-calls").ends_with(&format!("--message=[pair {id}: from Claude Code, message 1] hi\n")));
     w.fails(CODEX, &["listen"], "nothing to listen for: Claude Code's messages start a new turn here by themselves, once this one has ended. End your turn to get them");
 
     // A turn is not spent on the news when the partner already has a task.
@@ -299,13 +426,13 @@ fn an_agent_woken_when_a_command_ends() {
     assert!(out.contains(&format!("Start `pair listen --once --pair {id}` in the background with run_command")));
     assert!(out.ends_with("No task yet: Grok will send it. Once you are set up, end your turn.\n"));
 
-    assert_eq!(w.ok(AGY, &["listen", "--once", "--timeout", "1"]), "[pair] nothing yet\n");
+    assert_eq!(w.ok(AGY, &["listen", "--once", "--timeout", "1"]), format!("[pair {id}] nothing yet\n"));
     let waiting = w.command(AGY, &["listen", "--once"]).stdout(Stdio::piped()).spawn().unwrap();
     while !w.ok(GROK, &["status"]).contains("Antigravity: joined, listening") {}
     assert_eq!(w.ok(GROK, &["say", "two\nlines"]), "Sent to Antigravity (1 of 40).\n");
     assert_eq!(
         String::from_utf8(waiting.wait_with_output().unwrap().stdout).unwrap(),
-        "[pair: from Grok, message 1]\ntwo\nlines\n\n[pair] To hear from Grok again, run: pair listen --once\n"
+        format!("[pair {id}: from Grok, message 1]\ntwo\nlines\n\n[pair {id}] To hear from Grok again, run: pair listen --once --pair {id}\n")
     );
     assert!(w.ok(GROK, &["status"]).contains("Antigravity: joined, not listening"));
 }
@@ -319,9 +446,9 @@ fn two_of_the_same_agent() {
     assert!(w.ok(CLAUDE, &["say", "from one"]).starts_with("Sent to Claude Code 2 (2 of 40)."));
     w.ok(CLAUDE, &["end"]);
     let heard = w.ok(CLAUDE, &["listen", &id]);
-    assert!(heard.contains("[pair: from Claude Code 2, message 1] from two\n") && !heard.contains("from one"));
+    assert!(heard.contains(&format!("[pair {id}: from Claude Code 2, message 1] from two\n")) && !heard.contains("from one"));
     let heard = w.ok(other, &["listen", &id]);
-    assert!(heard.contains("[pair: from Claude Code, message 2] from one\n") && !heard.contains("from two"));
+    assert!(heard.contains(&format!("[pair {id}: from Claude Code, message 2] from one\n")) && !heard.contains("from two"));
 }
 
 #[test]
@@ -335,7 +462,7 @@ fn an_agent_pair_has_never_heard_of() {
     assert!(w.ok(CLAUDE, &["log"]).contains(" · kimi\nuse --as here\n"));
     w.ok(CLAUDE, &["say", "hello"]);
     let heard = w.ok(PLAIN, &["listen", "--once", "--pair", &id, "--as", "kimi"]);
-    assert!(heard.starts_with("[pair: from Claude Code, message 2]\nhello\n"));
+    assert!(heard.starts_with(&format!("[pair {id}: from Claude Code, message 2]\nhello\n")));
     assert!(heard.ends_with(&format!("run: pair listen --once --pair {id} --as kimi\n")));
     w.fails(PLAIN, &["say", "hi"], "run this from an agent's session. If you are an agent pair does not recognise, add --as NAME to every command");
     w.fails(PLAIN, &["status", "--as", "a/b"], "agent `a/b`: the id may only have letters, digits, - and _");
@@ -362,9 +489,9 @@ name = "My Grok"
 session_env = "GROK_SESSION_ID"
 wake = "lines"
 "#).unwrap();
-    w.pair(CLAUDE, &[("PI_SESSION", "pi-1")]);
+    let id = w.pair(CLAUDE, &[("PI_SESSION", "pi-1")]);
     assert_eq!(w.ok(CLAUDE, &["say", "hi"]), "Sent to Pi (1 of 40).\n");
-    assert_eq!(w.read("codex-calls"), "pi-1\n[pair: from Claude Code] hi\n");
+    assert_eq!(w.read("codex-calls"), format!("pi-1\n[pair {id}: from Claude Code, message 1] hi\n"));
     let list = w.ok(GROK, &["agents"]);
     assert!(list.contains("My Grok") && list.contains("(you)") && list.contains("Antigravity"), "{list}");
     fs::write(config.join("agents.toml"), "[[agent]]\nid = \"x\"\nname = \"X\"\nwake = \"push\"\n").unwrap();
@@ -398,11 +525,11 @@ fn a_closed_pane_is_noticed() {
 #[test]
 fn the_limit_holds_until_the_starter_raises_it() {
     let w = World::new();
-    w.pair(CLAUDE, CODEX);
+    let id = w.pair(CLAUDE, CODEX);
     assert_eq!(w.ok(CLAUDE, &["more", "1"]), "limit is now 1\n");
     w.ok(CODEX, &["say", "one"]);
-    let stop = "1 messages reached. Stop, sum up for the user and ask whether to go on (then: pair more)";
-    w.fails(CODEX, &["say", "two"], stop);
+    let stop = format!("1 messages reached. Stop, sum up for the user and ask whether to go on (then: pair more --pair {id})");
+    w.fails(CODEX, &["say", "two"], &stop);
     w.fails(CODEX, &["more"], "ask the user; Claude Code or the user raises the limit");
     assert_eq!(w.ok(CLAUDE, &["more"]), "limit is now 41\n");
 }
@@ -422,9 +549,13 @@ fn sessions_are_matched_to_their_pair() {
     w.fails(stranger, &["say", "--pair", &id, "hi"], &format!("this session is not in pair {id}"));
     w.fails(CODEX, &["join", &id], "another session already joined that pair");
     let other = started(&w.ok(stranger, &["start"]));
-    w.fails(CLAUDE, &["join", &other], &format!("this session is already in pair {id}; run `pair end` first"));
+    w.ok(CLAUDE, &["join", &other]);
+    w.ok(CLAUDE, &["join", &other]); // Rejoining still works while in several pairs.
+    w.ok(CLAUDE, &["say", "--pair", &other, "hi"]);
+    assert!(w.ok(stranger, &["log"]).contains("hi"));
+    assert!(w.ok(GROK, &["log"]).is_empty());
     // Codex's shells can carry another pane's ID, so it never counts for Codex.
-    w.ok(CODEX, &["join", &other]);
+    w.pair(stranger, CODEX);
     let same_block = &[("CODEX_THREAD_ID", "thread-2"), ("REX_BLOCK", "block:stale")];
     w.fails(same_block, &["status"], "this session is not in a pair (pair start, or pair join ID)");
     w.fails(AGY, &["join"], "which pair? pair join ID");
@@ -513,8 +644,9 @@ fn long_messages_both_ways_at_once_stay_whole() {
     assert!(!files.iter().any(|f| f.to_string_lossy().starts_with("inbox")), "{files:?}");
     w.ok(CLAUDE, &["end"]);
     let heard = w.ok(CLAUDE, &["listen", &id]);
-    assert_eq!(heard.lines().filter(|l| l.starts_with("[pair: from Grok,")).count(), 10, "{heard}");
-    assert!(!heard.contains("[pair: from Claude Code"));
+    let prefix = format!("[pair {id}: from Grok,");
+    assert_eq!(heard.lines().filter(|l| l.starts_with(&prefix)).count(), 10, "{heard}");
+    assert!(!heard.contains(": from Claude Code"));
 }
 
 #[test]
@@ -528,7 +660,7 @@ fn a_pair_from_an_older_layout_is_refused_not_lost() {
     fs::write(&meta, old.replace(",\n  \"format\": 1", "")).unwrap();
     let refused = format!(
         "pair {id} was started or joined by an older version of pair, and this one cannot carry its messages. \
-         Run `pair end`, then start a new pair"
+         Run `pair end --pair {id}`, then start a new pair"
     );
     w.fails(CLAUDE, &["say", "hi"], &refused);
     w.fails(GROK, &["listen"], &refused);
@@ -559,7 +691,7 @@ fn a_listener_stops_when_an_older_version_joins() {
     fs::rename(dir.join("meta.tmp"), dir.join("meta.json")).unwrap();
     let o = listener.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert_eq!(String::from_utf8(o.stdout).unwrap(), "[pair] Grok joined the pair and is ready.\n");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), format!("[pair {id}] Grok joined the pair and is ready.\n"));
     assert!(String::from_utf8(o.stderr).unwrap().contains("older version of pair"));
 }
 
@@ -611,6 +743,7 @@ fn help() {
     let (bare, bad) = (w.run(PLAIN, &[]), w.run(PLAIN, &["nope"]));
     assert_eq!((bare.code, bad.code), (0, 2));
     assert!(bare.out.starts_with("pair: let two coding agents"));
+    assert!(bare.out.contains("use --pair ID for say, listen, log, more and end"));
     assert_eq!(bare.out, bad.out);
 }
 

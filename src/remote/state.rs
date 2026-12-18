@@ -427,9 +427,7 @@ pub(super) fn repeat_join(previous: &State, until: u64) -> Result<(Channel, Stat
         terminal: None,
         named: false,
     };
-    if let Some(p) = crate::active(&me)? {
-        return Err(format!("already in pair {}", p.id));
-    }
+    super::require_free_session(&me)?;
     if !previous.folder.is_dir()
         || !previous
             .folder

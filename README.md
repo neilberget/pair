@@ -81,7 +81,22 @@ Just ask. These all work:
 
 Any of them may first ask whether you trust the folder. That one is yours to answer.
 
-A pair stops at 40 messages until you allow more. The agent that started it sums up at the end, and `pair log --pair ID` shows you the whole conversation afterwards.
+Each pair stops at 40 messages until you allow more. The agent that started it sums up at the end, and `pair log --pair ID` shows you the whole conversation afterwards.
+
+### Working with several partners
+
+One session can start or join several local pairs at once. For example, ask one agent to have two others investigate different parts of a bug. Either of those agents can also pair with a helper. Each conversation has two members, its own log and its own message limit. Messages stay between those two sessions.
+
+`pair status` lists your active pairs, including any still waiting for a partner. With one pair, `pair say 'Hello'` works as usual. With several, use `--pair ID` for `say`, `listen`, `log`, `more` and `end`. Use the ID in the message header even if two partners have the same name.
+
+```sh
+pair status
+pair say --pair 3fa9c1 'Can you check the query?'
+pair log --pair 8b26e4
+pair end --pair 3fa9c1
+```
+
+Ending one pair leaves the others running. The trusted remote preview over a socket or SSH needs a session free of local pairs and reserves it for one remote pair.
 
 ### Example: Claude builds the page, Codex draws the pictures
 
@@ -98,8 +113,8 @@ Codex uses its built-in image tool here, which works with your Codex sign-in and
 There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>/`, that both agents reach through the `pair` command.
 
 1. **Who is who.** Each agent gives the commands it runs its own session ID, for example `CODEX_THREAD_ID`. `pair start` writes down the first session's ID, and `pair join <id>` the second's.
-2. **Sending.** On `pair say`, the command looks up the session that ran it, finds the pair it is in, and addresses the message to the other member. That is why agents never have to name a recipient, and why several pairs can run at once.
-3. **Receiving.** For Codex, `codex queue` accepts the message for that exact session. A busy session may see it only after its current turn ends. For the others, `pair listen` watches the shared log in the background and prints messages addressed to that member. A stopped listener picks up where it left off.
+2. **Sending.** On `pair say`, the command checks that the session belongs to the selected pair and addresses the message to the other member.
+3. **Receiving.** For Codex, `codex queue` accepts the message for that exact session. A busy session may see it only after its current turn ends. Other agents run one `pair listen --pair ID` per pair in the background. Each watches that pair's log and prints messages addressed to that member. A stopped listener picks up where it left off.
 
 The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 

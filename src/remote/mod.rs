@@ -286,12 +286,19 @@ fn identity() -> Result<Option<Me>> {
     Ok(me)
 }
 
+/// With the registry locked, rule out both an existing reservation and
+/// any local pair, including one still waiting for its second member.
+fn require_free_session(me: &Me) -> Result {
+    if let Some(p) = crate::active(me)?.first() {
+        return Err(format!("already in pair {}", p.id));
+    }
+    Ok(())
+}
+
 fn prepare(previous: Option<&str>) -> Result {
     let me = identity()?.ok_or("prepare requires a recognized agent session")?;
     let _registry = store::registry_lock()?;
-    if let Some(p) = crate::active(&me)? {
-        return Err(format!("already in pair {}", p.id));
-    }
+    require_free_session(&me)?;
     let bin = std::env::current_exe().map_err(|e| e.to_string())?;
     let ch = Channel::create(&me, previous)?;
     let id = &ch.id;

@@ -50,7 +50,7 @@ is typed into a terminal, so a message can never answer a permission prompt.
                          print messages as they arrive; --once stops after the first
   pair log [N | -n COUNT]
                          the conversation, message N, or the last COUNT
-  pair status            who is connected
+  pair status            who is connected in each active local pair
   pair more [N]          allow N more messages (only when the user says so)
   pair end               finish; leaves both sessions open
   pair agents            the agents pair knows, and how each is woken
@@ -61,7 +61,11 @@ is typed into a terminal, so a message can never answer a permission prompt.
   pair remote --help     private link pilot or trusted sessions over your SSH tunnel.
                          Remote commands require separate approval.
 
-  --pair ID    use this pair (also reads the log of one that has ended)
+One session can start or join several local pairs. With just one, it is the
+default. With several, use --pair ID for say, listen, log, more and end.
+Run pair status to see the IDs. A remote preparation reserves the session.
+
+  --pair ID    select one pair (also reads the log of one that has ended)
   --as NAME    for an agent pair does not recognise: who you are, on every command
                With start and say, options go before the text. For a file,
                --pair ID can go before or after --file PATH.
@@ -160,18 +164,31 @@ fn place(m: &Meta, me: &Me) -> Option<usize> {
         .or_else(|| mine(&|x| me.terminal.is_some() && x.terminal == me.terminal))
 }
 
-/// This session's open pair, or None. A session is in one pair at a time.
-fn active(me: &Me) -> Result<Option<Pair>> {
+fn check_reservation(me: &Me) -> Result {
     if let Some(id) = remote::reserved(me)? {
         return Err(format!("this session is reserved for {id}. Use --pair {id} on each command"));
     }
-    let mut hits: Vec<_> =
-        store::open_pairs()?.into_iter().filter(|(_, m)| place(m, me).is_some()).collect();
-    let exact = |m: &Meta| m.members.iter().any(|x| x.session == me.session);
-    hits.sort_by(|(_, a), (_, b)| {
-        exact(a).cmp(&exact(b)).then(a.created.total_cmp(&b.created))
-    });
-    Ok(hits.pop().map(|(p, _)| p))
+    Ok(())
+}
+
+/// Include pairs kept across a session reset in the same terminal.
+fn active(me: &Me) -> Result<Vec<Pair>> {
+    check_reservation(me)?;
+    let mut pairs: Vec<_> = store::open_pairs()?
+        .into_iter()
+        .filter_map(|(p, m)| place(&m, me).map(|_| p))
+        .collect();
+    pairs.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(pairs)
+}
+
+fn default_pair(me: &Me) -> Result<Pair> {
+    let mut pairs = active(me)?;
+    if pairs.len() > 1 {
+        let ids = pairs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(format!("multiple active pairs: {ids}. Use --pair ID to choose one"));
+    }
+    pairs.pop().ok_or_else(|| NOT_IN_A_PAIR.into())
 }
 
 /// Pairs from before `store::FORMAT` kept messages where this version does not look.
@@ -179,8 +196,8 @@ fn current(m: &Meta) -> Result {
     if m.format < store::FORMAT {
         return Err(format!(
             "pair {} was started or joined by an older version of pair, and this one cannot carry its messages. \
-             Run `pair end`, then start a new pair",
-            m.id
+             Run `pair end --pair {}`, then start a new pair",
+            m.id, m.id
         ));
     }
     Ok(())
@@ -191,11 +208,16 @@ fn mine(args: &Args) -> Result<(Pair, Meta, Me, usize)> {
     let me = args.me()?;
     let p = match &args.pair {
         Some(id) => Pair::open(id)?,
-        None => active(&me)?.ok_or(NOT_IN_A_PAIR)?,
+        None => default_pair(&me)?,
     };
-    let m = p.meta()?;
-    let n = place(&m, &me).ok_or_else(|| format!("this session is not in pair {}", p.id))?;
+    let (m, n) = membership(&p, &me)?;
     Ok((p, m, me, n))
+}
+
+fn membership(p: &Pair, me: &Me) -> Result<(Meta, usize)> {
+    let m = p.meta()?;
+    let n = place(&m, me).ok_or_else(|| format!("this session is not in pair {}", p.id))?;
+    Ok((m, n))
 }
 
 fn partner(m: &Meta, me: usize) -> Option<&Member> {
@@ -208,7 +230,11 @@ fn partner_name(m: &Meta, me: usize) -> &str {
 
 /// A pair command as this session has to type it.
 fn command(me: &Me, id: &str, what: &str) -> String {
-    if me.named { format!("pair {what} --pair {id} --as {}", me.agent.id) } else { format!("pair {what}") }
+    let mut cmd = format!("pair {what} --pair {id}");
+    if me.named {
+        cmd += &format!(" --as {}", me.agent.id);
+    }
+    cmd
 }
 
 /// Known only for a partner that was opened in a pane.
@@ -233,15 +259,14 @@ fn push(to: &Member, message: &str) -> Result {
 /// How this session hears from its partner, and the rules of working together.
 fn briefing(me: &Me, m: &Meta, place: usize, partner: &str) -> String {
     let hear = match me.agent.wake {
-        Wake::Push => "Its messages arrive here as new messages starting with [pair: from ...]. \
-                       Do not poll or wait for them; with nothing else to do, end your turn."
-            .into(),
+        Wake::Push => format!(
+            "Its messages arrive here as new messages starting with [pair {}: from ...]. \
+             Do not poll or wait for them. With nothing else to do, end your turn.",
+            m.id
+        ),
         wake => {
             let once = if wake == Wake::Exit { " --once" } else { "" };
-            let mut listen = command(me, &m.id, &format!("listen{once}"));
-            if !me.named {
-                listen += &format!(" --pair {}", m.id);
-            }
+            let listen = command(me, &m.id, &format!("listen{once}"));
             format!(
                 "{}\nDo this first: it is how you hear from {partner}. Messages sent while it is not running are kept.",
                 me.agent.listen(&listen, partner, &me.session)
@@ -257,9 +282,9 @@ fn briefing(me: &Me, m: &Meta, place: usize, partner: &str) -> String {
 }
 
 fn start(mut args: Args) -> Result {
-    let place = args.value("--where")?.unwrap_or_else(|| "right".into());
-    if place != "none" && !rex::PLACES.contains(&place.as_str()) {
-        return Err(format!("--where is {} or none, not {place}", rex::PLACES.join(", ")));
+    let placement = args.value("--where")?.unwrap_or_else(|| "right".into());
+    if placement != "none" && !rex::PLACES.contains(&placement.as_str()) {
+        return Err(format!("--where is {} or none, not {placement}", rex::PLACES.join(", ")));
     }
     let beside = args.value("--beside")?;
     let with = args.value("--with")?.map(|id| agents::named(&id)).transpose()?;
@@ -268,18 +293,19 @@ fn start(mut args: Args) -> Result {
     }
     let me = args.me()?;
     let _registry = store::registry_lock()?;
-    if let Some(p) = active(&me)? {
-        return Err(format!("this session is already in pair {}; run `pair end` first", p.id));
-    }
+    check_reservation(&me)?;
     let cwd = std::env::current_dir().map_err(|e| format!("no current folder: {e}"))?;
     let cwd = cwd.to_string_lossy().into_owned();
     // Before the pair is made, so that not knowing the pane leaves nothing behind.
     let beside = match beside {
-        _ if with.is_none() || place == "none" => None,
+        _ if with.is_none() || placement == "none" => None,
         None => {
-            // This session is in no pair, so it is not the partner in any of these.
-            let open = store::open_pairs()?;
-            let taken: Vec<_> = open.into_iter().filter_map(|(_, m)| m.pane).collect();
+            // The pane recorded for member 2 may be our own.
+            let taken: Vec<_> = store::open_pairs()?
+                .into_iter()
+                .filter(|(_, m)| place(m, &me) != Some(2))
+                .filter_map(|(_, m)| m.pane)
+                .collect();
             rex::own_pane(&cwd, &taken)?
         }
         given => given,
@@ -320,13 +346,13 @@ fn start(mut args: Args) -> Result {
         out!("{briefing}");
         return Ok(());
     };
-    let opened = beside.map(|b| rex::open(&argv, &b, &place, &cwd, &format!("{partner} (pair)")));
+    let opened = beside.map(|b| rex::open(&argv, &b, &placement, &cwd, &format!("{partner} (pair)")));
     if let Some(Ok(pane)) = opened {
         p.update(|m| {
             m.pane = Some(pane);
             Ok(())
         })?;
-        out!("Pair {id} created. {partner} is opening in a new {}.\n", if place == "tab" { "tab" } else { "pane" });
+        out!("Pair {id} created. {partner} is opening in a new {}.\n", if placement == "tab" { "tab" } else { "pane" });
     } else {
         let why = opened.and_then(|o| o.err()).map_or(String::new(), |e| format!(" No pane could be opened ({e})."));
         out!(
@@ -354,9 +380,7 @@ fn join(args: Args) -> Result {
     let me = args.me()?;
     let _registry = store::registry_lock()?;
     let p = Pair::open(args.first().or(args.pair.as_deref()).ok_or("which pair? pair join ID")?)?;
-    if let Some(other) = active(&me)?.filter(|a| a.id != p.id) {
-        return Err(format!("this session is already in pair {}; run `pair end` first", other.id));
-    }
+    check_reservation(&me)?;
     let joined = |m: &Meta| format!("{} joined the pair and is ready.", m.members[1].name);
     let m = p.record(|m| {
         if m.ended {
@@ -388,9 +412,9 @@ fn join(args: Args) -> Result {
     // This costs the starter a turn, so only when it has something to do with it.
     if agents::of_member(&starter.agent)?.wake == Wake::Push
         && m.awaited
-        && let Err(e) = push(starter, &format!("[pair] {}", joined(&m)))
+        && let Err(e) = push(starter, &format!("[pair {}] {}", p.id, joined(&m)))
     {
-        out!("{} could not be told you joined ({e}); it can still see it in `pair status`.\n", starter.name);
+        out!("{} could not be told you joined ({e}). It can still see it in `pair status --pair {}`.\n", starter.name, p.id);
     }
     out!("{}", briefing(&me, &m, 2, &starter.name));
     if m.task.is_empty() {
@@ -452,8 +476,8 @@ fn say(args: Args) -> Result {
         }
         if m.sent >= m.limit {
             return Err(format!(
-                "{} messages reached. Stop, sum up for the user and ask whether to go on (then: pair more)",
-                m.limit
+                "{} messages reached. Stop, sum up for the user and ask whether to go on (then: pair more --pair {})",
+                m.limit, p.id
             ));
         }
         m.sent += 1;
@@ -461,7 +485,7 @@ fn say(args: Args) -> Result {
         Ok(((m.sent, m.limit), (!pushed).then(|| entry(m.sent))))
     })?;
     if pushed {
-        if let Err(e) = push(to, &format!("[pair: from {from}] {text}")) {
+        if let Err(e) = push(to, &format!("[pair {}: from {from}, message {n}] {text}", p.id)) {
             p.update(|m| {
                 m.sent -= 1;
                 Ok(())
@@ -523,6 +547,9 @@ fn listen(mut args: Args) -> Result {
         None => None,
     };
     if let Some(id) = args.first() {
+        if args.pair.is_some() || args.rest.len() != 1 {
+            return Err("usage: pair listen [--pair ID] [--once] [--timeout SECONDS]".into());
+        }
         args.pair = Some(id.to_string());
     }
     let (p, m, who, me) = mine(&args)?;
@@ -542,12 +569,12 @@ fn listen(mut args: Args) -> Result {
         let (entries, read_to) = p.unread(me)?;
         for e in &entries {
             match e {
-                Entry::Event { event, .. } => out!("[pair] {event}"),
+                Entry::Event { event, .. } => out!("[pair {}] {event}", p.id),
                 Entry::Message { n, text, from, .. } if once => {
-                    out!("[pair: from {from}, message {n}]\n{text}\n");
+                    out!("[pair {}: from {from}, message {n}]\n{text}\n", p.id);
                 }
                 Entry::Message { n, text, from, .. } => {
-                    out!("[pair: from {from}, message {n}] {}", preview(text, *n, &p.id));
+                    out!("[pair {}: from {from}, message {n}] {}", p.id, preview(text, *n, &p.id));
                 }
             }
         }
@@ -555,17 +582,17 @@ fn listen(mut args: Args) -> Result {
             p.mark_read(me, pos)?;
         }
         if m.ended {
-            out!("[pair] ended");
+            out!("[pair {}] ended", p.id);
             break;
         }
         current(&m)?; // an older version that joins drops the format
         if once && !entries.is_empty() {
             let again = command(&who, &p.id, "listen --once");
-            out!("[pair] To hear from {} again, run: {again}", partner_name(&p.meta()?, me));
+            out!("[pair {}] To hear from {} again, run: {again}", p.id, partner_name(&m, me));
             break;
         }
         if timeout.is_some_and(|t| began.elapsed() >= t) {
-            out!("[pair] nothing yet");
+            out!("[pair {}] nothing yet", p.id);
             break;
         }
         sleep(Duration::from_millis(500));
@@ -609,7 +636,7 @@ fn log(args: Args) -> Result {
             }
             p
         }
-        None => active(&args.me()?)?.ok_or(NOT_IN_A_PAIR)?,
+        None => default_pair(&args.me()?)?,
     };
     let mut rows = p.messages()?;
     rows.retain(|r| matches!(r, Entry::Message { .. }));
@@ -636,11 +663,26 @@ fn log(args: Args) -> Result {
 }
 
 fn status(args: Args) -> Result {
-    let (p, m, _, me) = mine(&args)?;
+    let who = args.me()?;
+    let pairs = match &args.pair {
+        Some(id) => vec![Pair::open(id)?],
+        None => active(&who)?,
+    };
+    if pairs.is_empty() {
+        return Err(NOT_IN_A_PAIR.into());
+    }
+    for p in pairs {
+        let (m, me) = membership(&p, &who)?;
+        show_status(&p, &m, me)?;
+    }
+    Ok(())
+}
+
+fn show_status(p: &Pair, m: &Meta, me: usize) -> Result {
     out!("pair {} in {}: {} of {} messages{}", p.id, m.cwd, m.sent, m.limit, if m.ended { ", ended" } else { "" });
     for (i, x) in m.members.iter().enumerate() {
         let n = i + 1;
-        let state = if n != me && gone(&m, n) {
+        let state = if n != me && gone(m, n) {
             "session closed"
         } else if agents::of_member(&x.agent)?.wake == Wake::Push {
             "joined, messages go straight in"
