@@ -1087,6 +1087,8 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     };
     let (success, out) = inspect(&format!("{url}\n"));
     assert!(success && out.contains("checked offline"));
+    // The link's page names the version its relay expects. This is what to compare it with.
+    assert!(out.contains(concat!("This is pair ", env!("CARGO_PKG_VERSION"), "\n")));
     let mut expired = w.command(CLAUDE, &["remote", "connect", "--confirm"])
         .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let old = url.replace("9999999999999", "1000000000000");

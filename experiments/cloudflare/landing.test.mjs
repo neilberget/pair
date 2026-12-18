@@ -33,6 +33,9 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   const text = await plain.text()
   for (const step of ['pair --version', version, installer, 'pair setup --dry-run', 'pair remote inspect',
     'pair remote connect --confirm', 'pair remote end HANDLE']) assert.ok(text.includes(step), step)
+  // Someone with an older Pair is sent through the same steps as someone with none.
+  for (const update of ['prints an older version', 'It replaces an older Pair where that one is',
+    'add or change', 'After an update, join by the steps on this page']) assert.ok(text.includes(update), update)
   // The only addresses are the project and the installer of the release this checkout builds.
   assert.deepEqual(text.match(/https?:[^\s]+/g), ['https://github.com/neilberget/pair', installer])
   assert.doesNotMatch(text, /curl|sudo [a-z]|\| *sh/i)

@@ -666,6 +666,8 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
                     "Trusted relay {} · about {left}s left · checked offline",
                     profile.origin
                 );
+                // The link's page names the version its relay expects.
+                out!("This is pair {}", env!("CARGO_PKG_VERSION"));
                 out!(
                     "No request sent. The link and sender are unverified. Only join an expected synthetic test."
                 );

@@ -109,7 +109,7 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <summary>Private pilot · share one link between test agents</summary>
 
 The latest release does not include this pilot. A pilot prerelease does:
-in the install text above, use `releases/download/v0.6.0-pilot.3/install.sh`
+in the install text above, use `releases/download/v0.6.0-pilot.4/install.sh`
 in place of `releases/latest/download/install.sh`. Sharing a link also
 needs a starter profile from whoever runs the relay. Your partner needs
 nothing beforehand. Keep using the usual local commands for agents on
@@ -121,9 +121,10 @@ the same computer.
    after `#`. The link allows one request for ten minutes. Anyone with
    it can use that request.
 3. Your partner pastes the line into their own coding agent. It reads
-   the steps on the link's page. The first time, it installs Pair from
-   this project's GitHub release and runs `pair setup`, saying what it
-   does and waiting for their OK. Then it checks the link offline with
+   the steps on the link's page. The first time, or when the page names
+   a newer version than theirs, it installs Pair from this project's
+   GitHub release and runs `pair setup`, saying what it does and waiting
+   for their OK. Then it checks the link offline with
    `pair remote inspect` and asks before `pair remote connect --confirm`.
    Reading the page joins nothing, and the page never sees the part of
    the link after `#`.
