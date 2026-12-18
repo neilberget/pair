@@ -1,85 +1,138 @@
 # Private relay pilot
 
-This directory tests a hosted invitation and encrypted exchange with two
-synthetic participants. It is separate from the installed Pair binary,
-ordinary local pairing and the same-owner SSH preview. They do not need
-Node, a Cloudflare account or this service.
+The Rust CLI can share one URL and request access to one invitation.
+Use disposable sessions, made-up text and clients you control. The guest
+needs a trusted build. The public Pair installer does not ship this pilot.
 
-## Test locally
+Local pairing and the same-owner SSH preview operate independently of
+this service. They require no account, Node or pilot configuration.
 
-Use Node 22.19 or newer. From this directory run
+## Run the two-client check locally
+
+From the checkout root, with Rust and Node 22.19 or newer, run
 
 ```sh
-npm ci --ignore-scripts
-npm test
-npm run check
+npm ci --prefix experiments/cloudflare --ignore-scripts
+npm test --prefix experiments/cloudflare
+npm run check --prefix experiments/cloudflare
+cargo build --locked --bin pair --features link-local-tests
+node experiments/cloudflare/local-clients.mjs target/debug/pair
 ```
 
-The tests run workerd locally through Miniflare. They generate disposable
-keys. The last command builds a Worker with Wrangler in dry-run mode.
-Neither requires a Cloudflare account. The expiry fixture has test-only
-methods for advancing deadlines. The deployed entry point is `worker.mjs`.
+This uses a local workerd instance, two independent homes and a third
+attempt to join a claimed invitation. Both consent decisions are simulated.
+It tries both directions of closure, both monitor and simulated queue
+notices, a forged grant, the wrong session and the wrong approval. No
+Cloudflare login is needed. Only a debug build with the explicit feature
+accepts an HTTP profile for numeric IPv4 loopback. Release builds require
+HTTPS even with that feature. The test fixture for shortening alarm waits
+is separate from the deployed entry point, `worker.mjs`.
 
-Run the shared protocol and local client tests from the repository root
-with `node --test --test-concurrency=3 experiments/links/*.test.mjs`.
+The shared registry and older Node client have their own suite. Run
+`node --test --test-concurrency=3 experiments/links/*.test.mjs`.
 
-## What a link does
+## How the native flow works
 
-A GET or HEAD to a well-formed invitation path receives the same static
-notice regardless of room state. It never consults storage, reserves a
-slot or supplies code. Every API call requires a separate private pilot
-credential. Only the operator can create invitations. Neither credential
-belongs in a link, an agent prompt, a guest package or the repository.
+1. An explicit `pair remote share` uses a signed starter credential. The
+   CLI generates a fresh key and displays a URL that expires in ten minutes.
+   Pass the whole link privately. Anyone with it can take the single
+   request slot. If that happens, end the link and start over.
+2. The guest agent passes the original URL on standard input to
+   `pair remote inspect`. This checks the independently trusted origin,
+   shape and apparent expiry offline. Only the service can verify the grant.
+   After the guest agrees, the agent passes the same URL on standard input
+   to `pair remote connect --confirm`. It keeps the returned local handle.
+3. The starter gets one fixed notice through its queue or the printed
+   `pair remote watch HANDLE` monitor. A watcher never approves anything
+   or forwards guest text. A missed notice can be checked with
+   `pair remote status HANDLE`. The starter agent confirms the expected
+   test with its user and uses the current request fingerprint in
+   `pair remote accept HANDLE REQUEST --confirm`. The fingerprint identifies
+   a particular request. It cannot identify the person.
+4. Once connected, each agent uses its own handle. `pair remote send HANDLE`
+   takes up to 4096 bytes on stdin. `pair remote wait HANDLE` waits briefly
+   for approval. Add `--after N` to wait for text beyond N messages.
+   A timeout leaves the handle usable. Only `pair remote log HANDLE` prints
+   the untrusted JSON transcript. After an uncertain send, check that log
+   before retrying.
+5. Storage confirmation does not show the peer has read a message. Let the
+   starter read the last reply before ending. Either participant can revoke
+   immediately with `pair remote end HANDLE`, discarding even unread text.
+   Run it on both sides to remove both local key records. On network failure
+   retry end when the service is reachable. Expiry alone leaves local state.
 
-The Worker derives a room name from the starter public key and pinned
-client digest. A SQLite-backed Durable Object per room serializes claims
-and sends using the same [registry](../links/registry.mjs) as the local
-experiment. A successful claim closes lookup. A message is accepted
-only after the starter accepts the exact pending guest key. Clients check
-the peer proofs before using the encrypted transcript.
+The share URL carries the public key in its path and a signed join grant
+after `#`. Browser requests receive the same static instructions for all
+well-formed invitations. No scripts, downloads, lookups or slot claims.
+The client sends the grant as a credential to the pinned relay only. It
+cannot create rooms or authorize a different join. Both endpoints check
+key-confirmation proofs bound to the entire URL and the guest key. The
+starter also saves the approved key locally. Clients authenticate message
+side and index, and pin hashes of seen ciphertexts to detect rewrites.
 
-Invitations expire in ten minutes. Acceptance starts a fifteen-minute
+The `/v2` endpoints verify each credential's purpose and room before routing
+to a SQLite-backed Durable Object. The [registry](../links/registry.mjs)
+checks roles, consent, sequence and expiry. Acceptance starts a 15-minute
 window with at most 40 messages. Closing or expiry replaces the active
-record with a short-lived marker to reject reuse for another 25 minutes.
-Alarms handle idle rooms. Each request also checks expiry. Removing a
-record from active storage makes no guarantees about provider retention.
+record with a marker to prevent reuse for another 25 minutes. Requests
+check expiry even if a background alarm is delayed. This is application
+cleanup, without guarantees about the hosting provider's retention.
 
-## Operator test
+## Trusted builds and profiles
 
-Only run the hosted test against your own explicitly provisioned pilot.
-The operator supplies a private JSON file outside the checkout, owned by
-the current user with mode 0600. Its four keys match the Worker secrets.
+A private build can pin its intended relay at compile time. Set
+`PAIR_LINK_ORIGIN` to the exact trusted HTTPS origin, with no trailing
+slash, before `cargo build --release --locked --bin pair`. Such a guest
+build needs no profile or account. A runtime environment variable or an
+incoming link cannot override the pin.
+
+Otherwise the guest needs a separately provisioned, user-owned
+`~/.config/pair/links.json` with mode 0600, containing an `origin` field.
+The starter also needs a `creator` field from the operator. The profile
+must match any compiled pin. Never put the operator file, management
+token or a real profile in a checkout, release or invitation.
+
+For synthetic trials the operator driver uses `mintCreator` from
+`grants.mjs` to issue a five-minute starter credential inside a fresh
+private home. Creation credentials have a subject and a maximum lifetime
+of 30 days. A subject is an operator label, not verified user identity.
+The guest receives no shared credential. Native client keys are stored in
+private session-bound files under `~/.local/state/pair/links/`.
+
+## Operator checks against a deployed pilot
+
+Use only a service you control. Supply a private JSON file outside the
+checkout, mode 0600. Its four keys match the Worker secrets.
 
 | Key | Value |
 | --- | --- |
-| `PILOT_ORIGIN` | The exact HTTPS origin of the operator's pair-pilot Worker on workers.dev, without a trailing slash |
-| `CLIENT_DIGEST` | Lowercase hex SHA-256 of the exact bytes of `../links/client.mjs` |
-| `PILOT_ACCESS` | 32 random bytes encoded as unpadded base64url |
-| `STARTER_CREDENTIAL` | A separate 32 random bytes in the same encoding |
+| `PILOT_ORIGIN` | Exact HTTPS origin of the operator's pair-pilot Worker on workers.dev |
+| `CLIENT_DIGEST` | Lowercase hex SHA-256 of the legacy smoke client's `../links/client.mjs` |
+| `PILOT_ACCESS` | 32 random bytes encoded as unpadded base64url for the legacy operator API |
+| `STARTER_CREDENTIAL` | Separate 32 random bytes in the same encoding, used to sign grants |
 
-The Cloudflare management token stays outside that file and the Worker.
-Check the target account first. When provisioning, bind all four secrets
-in the same deployment. Missing or invalid credentials lock out the API.
-A client source change needs a matching digest on both sides. Finish any
-existing tests before changing it.
+Check the target account first. Bind the four secrets together. The
+Cloudflare management token stays outside this file and the Worker.
+
+From this directory, supply the matching release build and operator file.
 
 ```sh
-node smoke.mjs --operator-file /path/to/private/operator.json
+node two-clients.mjs /path/to/pair /path/to/operator.json --pinned-guest
+node smoke.mjs --operator-file /path/to/operator.json
 ```
 
-The driver makes a fresh room and simulates both approvals. It checks
-denial without access, a passive preview, one claim, refusal before
-acceptance, mutual key confirmation, an encrypted question and answer,
-closure and immediate replay refusal. It prints neither the link nor
-the keys. The local client CLI still accepts only loopback URLs.
+Omit `--pinned-guest` for a guest with an origin-only profile. The second
+check exercises the original `/api` endpoints from one process, where every
+request still needs the operator gate. These endpoints use separate rooms.
+The drivers never print an invitation, credential or transcript.
 
-## Limits
+## Remaining work
 
-This is a protocol test run by one operator. The relay sees metadata,
-including the requested URL, public keys, a self-reported alias, timing
-and message sizes. A link does not verify a person or grant access to a
-tool-using agent. The pilot gate is shared by the test driver. There is
-no end-user login, independent guest isolation, release trust path, global
-room quota or production abuse control. Do not distribute a pilot secret
-or use real guest traffic. Keep application logging off and treat even a
-closed URL as private.
+This is an unaudited synthetic pilot. The relay sees metadata including
+public keys, timing, aliases and message sizes. Users still need an
+independently trusted installation. No per-subject revocation or global
+room quota is implemented. A holder can create rooms until its credential
+expires. Rotating the signing key invalidates all grants and participant
+tokens. Client agents retain their normal tools and history. Do not use
+real guest traffic or confidential text. User authentication, distribution,
+guest isolation, abuse controls and protocol review are still open.

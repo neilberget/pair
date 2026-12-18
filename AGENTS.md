@@ -29,6 +29,11 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   `route.rs` checks saved routes and `selection.rs` offers fresh preparations.
   `bridge/repeat.rs` waits for another task in the same owner terminals.
   Only a fresh invitation, private verification and both approvals can connect it.
+- `src/remote/links.rs` and `src/remote/links/`: opt-in, synthetic one-link
+  pilot. `experiments/cloudflare/` hosts its Worker and two-client fixture.
+  Keep this separate from the SSH bridge, ordinary local commands and
+  setup permissions. Only share synthetic pilot URLs in the test flow.
+  Never paste a `pair1.` invitation, a verification code or credentials.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.

@@ -1,5 +1,6 @@
-//! Same-owner experiments. Only the owner selects a transport.
+//! Trusted same-owner bridges and a separate, opt-in synthetic link pilot.
 mod bridge;
+mod links;
 mod protocol;
 mod route;
 mod selection;
@@ -23,6 +24,20 @@ use std::{
 };
 
 const HELP: &str = "\
+Private one-link pilot · synthetic examples only, with a trusted relay profile.
+  pair remote share                 create one expiring link
+  pair remote inspect               check a link on stdin offline
+  pair remote connect --confirm     request access using that link on stdin
+  pair remote watch HANDLE          one fixed starter notice, no peer text
+  pair remote status HANDLE         show the phase and request fingerprint
+  pair remote wait HANDLE [--after N]  wait briefly for a decision or new text
+  pair remote accept HANDLE REQUEST --confirm  approve this request only
+  pair remote send HANDLE           send agreed text from stdin
+  pair remote log HANDLE            read the untrusted transcript as JSON
+  pair remote end HANDLE            discard unread messages and remove local keys
+Never give anyone your profile. Ask before requesting or accepting access.
+Sharing a link allows one request. A request does not verify a person's identity.
+
 Developer preview. Use two trusted sessions on computers you control.
 Use the same revision of pair on PATH in owner and agent shells. See the
 README for developer installation, skill and permission checks.
@@ -62,7 +77,7 @@ directory containing only ca.der. Never copy create.key. See the README.
 After a configuration error retry only if pair status --pair ID says prepared.
 Copy the invitation as one unwrapped line. Verify the code in the join terminal,
 then approve in each owner terminal.
-Keep invitations and codes private. Never put them in commands or agent chat.
+Keep these terminal invitations and codes private. Never put them in commands or agent chat.
 For --socket stay on one computer. Use one absolute path in a private directory.
 Inspect each command, then repeat it with --approve. This path is plaintext.
 Tests allow messages and agent wake-ups for up to 30 minutes.
@@ -125,6 +140,8 @@ pub fn run(rest: Vec<String>) -> Result {
             out!("{HELP}");
             Ok(())
         }
+        "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "accept" | "send"
+        | "log" | "end" => links::run(verb, args),
         "prepare" => match args {
             [] => prepare(None),
             [flag, previous] if flag == "--again" => prepare(Some(previous)),

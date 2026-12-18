@@ -1,9 +1,11 @@
 // Locked test deployment. Only the operator's synthetic driver has access.
 // Never serve code, return a private key, or log a URL, header or message.
 import { DurableObject } from 'cloudflare:workers'
+import { preview } from './landing.mjs'
 import { Buffer } from 'node:buffer'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createRegistry, key } from '../links/registry.mjs'
+import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './grants.mjs'
 
 const common = {
   'Cache-Control': 'no-store',
@@ -71,6 +73,55 @@ async function readBody(request) {
   }
 }
 
+// Two independent clients, and no shared pilot secret. Each caller holds
+// a signed grant for one thing: creating rooms, one join, or one side of one
+// room. All of them are checked here, before a room's storage is reached.
+// The room object keeps the registry's own bearer checks behind this one.
+async function v2(request, env, url) {
+  if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return refuse(403)
+  const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end))?)$/.exec(url.pathname)
+  if (!route || (!route[1] && !key(route[2]))) return refuse(404)
+  let id = route[2]
+  const action = route[1] ?? route[3] ?? 'status'
+  const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
+  // What the registry is shown: the starter credential to create a room,
+  // nothing for a join, and otherwise the participant token it issued.
+  let authorization
+  if (action === 'invite') {
+    if (!verifyCreator(env, offered)) return refuse(401)
+    authorization = 'Bearer ' + env.STARTER_CREDENTIAL
+  } else if (action === 'join') {
+    if (!verifyJoin(env, id, offered)) return refuse(401)
+  } else {
+    const held = unwrapToken(env, id, offered)
+    if (!held) return refuse(401)
+    if (action === 'accept' && held.role !== 'starter') return refuse(403)
+    authorization = 'Bearer ' + held.raw
+  }
+  const write = action !== 'status'
+  if (request.method !== (write ? 'POST' : 'GET')) return refuse(405)
+  const body = write ? await readBody(request) : undefined
+  if (body instanceof Response) return body
+  if (action === 'invite') {
+    if (!key(body?.id)) return refuse(400)
+    id = body.id
+  }
+  // The prefix keeps these rooms apart from the ones /api derives.
+  const room = env.ROOMS.getByName('v2:' + id)
+  let { status, payload } = await room.perform({
+    action, id: action === 'invite' ? null : id, body, authorization,
+  })
+  if (action === 'invite' && status === 201) {
+    payload = {
+      ...payload, token: wrapToken(env, id, 'starter', payload.token),
+      grant: mintJoin(env, id, payload.expires),
+    }
+  } else if (action === 'join' && status === 200) {
+    payload = { ...payload, token: wrapToken(env, id, 'guest', payload.token) }
+  }
+  return Response.json(payload, { status, headers: common })
+}
+
 async function handle(request, env) {
   const url = new URL(request.url)
   if (!key(env.PILOT_ACCESS) || !key(env.STARTER_CREDENTIAL) ||
@@ -84,12 +135,10 @@ async function handle(request, env) {
   const page = /^\/join\/([A-Za-z0-9_-]{43})$/.exec(url.pathname)
   if (page && key(page[1])) {
     if (!['GET', 'HEAD'].includes(request.method)) return refuse(405)
-    const text = 'Pair · private relay test. Reading this page does not join. No installation or public access is available.\n'
-    return new Response(request.method === 'GET' ? text : null, {
-      headers: { ...common, 'Content-Type': 'text/plain; charset=utf-8' },
-    })
+    return preview(request, common)
   }
 
+  if (url.pathname.startsWith('/v2/')) return v2(request, env, url)
   if (!url.pathname.startsWith('/api/')) return refuse(404)
   if (request.headers.has('origin') || request.headers.has('sec-fetch-site') ||
       !matches(request.headers.get('x-pair-pilot'), env.PILOT_ACCESS)) return refuse(403)

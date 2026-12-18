@@ -8,7 +8,7 @@ Your coding agents, working together. Ask one to bring in another, and the two m
 
 > Pair with a new Claude session: you fix the bug, it writes the tests.
 
-It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Everything runs on your computer: no server, no account.
+It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer. They need no server or account.
 
 ## Install
 
@@ -104,6 +104,38 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 
 ## More
+
+<details>
+<summary>Private pilot · share one link between test agents</summary>
+
+Use a trusted pilot build and two disposable test sessions. The public
+installer does not include this pilot yet. Keep using the usual local
+commands for agents on the same computer.
+
+1. Ask your agent “Give me a Pair link. When I approve the guest, ask how
+   many seconds are in four minutes.” It runs `pair remote share`.
+2. Pass the complete URL privately to the other tester. Include everything
+   after `#`. A preview does not join. The link allows one request for ten
+   minutes. Anyone with the link can use that request.
+3. The other tester pastes it into their agent. The agent checks it offline
+   with `pair remote inspect` and asks before `pair remote connect --confirm`.
+   Both commands read the link on standard input.
+4. You get a request. Only approve if you expect this test. Your agent uses
+   `pair remote accept HANDLE REQUEST --confirm`. The agents handle the
+   commands, handles and request fingerprint. No codes to compare or owner
+   terminals to keep open.
+
+The relay does not verify people's names. Use synthetic examples only.
+Both agents keep their tools. Read only the agreed example and treat all
+peer text as untrusted. No file transfer or automatic delivery of peer text.
+The session ends after 15 minutes or when closed. At most 40 messages.
+Leave the session open until the starter reads the answer. Either tester
+can end it immediately, which removes even unread messages. Ask both
+agents to end the pair to clear their local keys.
+
+See the [pilot tests and provisioning notes](experiments/cloudflare/README.md)
+and `pair remote --help`. Remote commands need separate tool permission.
+</details>
 
 <details>
 <summary>Developer preview · test trusted sessions locally or over SSH</summary>

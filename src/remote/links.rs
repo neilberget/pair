@@ -1,0 +1,551 @@
+//! Private synthetic link pilot. Never route remote text into a local pair,
+//! queue, shell or permission prompt. Only an explicit log prints peer text.
+mod api;
+mod crypto;
+mod local;
+mod notice;
+
+use crate::Result;
+use api::{Api, CLOSED};
+use crypto::{Channel, key};
+use local::Record;
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, IsTerminal, Read},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const GUEST: &str = "guest";
+const STARTER: &str = "starter";
+const ALIAS: &str = "Guest";
+const INVALID: &str = "invalid or changed Pair link. Stop and request a fresh invitation";
+const CONSENT: &str = "ask your own user first. Access requires an explicit --confirm";
+const USAGE: &str = "invalid link command. See pair remote --help";
+const LIMIT: usize = 40;
+
+fn check(ok: bool) -> Result {
+    ok.then_some(()).ok_or_else(|| INVALID.into())
+}
+
+fn now() -> u64 {
+    (crate::store::now() * 1000.) as u64
+}
+
+fn fingerprint(value: &str) -> String {
+    digest(&SHA256, value.as_bytes()).as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn input(limit: usize) -> Result<String> {
+    let mut text = String::new();
+    let stdin = io::stdin();
+    let mut stream = stdin.lock().take(limit as u64 + 1);
+    if stdin.is_terminal() {
+        stream.read_line(&mut text)
+    } else {
+        stream.read_to_string(&mut text)
+    }
+    .map_err(|_| "expected UTF-8 text on standard input")?;
+    if text.len() > limit || text.trim().is_empty() {
+        return Err(format!("provide 1 to {limit} bytes on standard input"));
+    }
+    Ok(text)
+}
+
+fn deadline(grant: &str) -> Result<u64> {
+    let (ms, mac) = grant.split_once('.').ok_or(INVALID)?;
+    check(
+        key(mac)
+            && ms.len() == 13
+            && !ms.starts_with('0')
+            && ms.bytes().all(|b| b.is_ascii_digit()),
+    )?;
+    ms.parse().map_err(|_| INVALID.into())
+}
+
+fn invitation<'a>(origin: &str, text: &'a str) -> Result<(&'a str, &'a str)> {
+    let (id, grant) = text
+        .strip_prefix(origin)
+        .and_then(|s| s.strip_prefix("/join/"))
+        .and_then(|s| s.split_once('#'))
+        .ok_or(INVALID)?;
+    check(key(id))?;
+    deadline(grant)?;
+    Ok((id, grant))
+}
+
+fn creator(token: &str) -> Result {
+    let (subject, signed) = token.split_once('.').ok_or(INVALID)?;
+    check(
+        (1..=32).contains(&subject.len())
+            && subject
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+    )?;
+    if deadline(signed)? <= now() {
+        return Err("your share permission expired. Request a fresh starter profile".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Guest {
+    key: String,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Session {
+    owner: (String, String),
+    url: String,
+    side: String,
+    secret: String,
+    token: String,
+    // Guest pins its own identity at join. Starter pins one specific decision
+    // before posting acceptance. A relay's phase alone never authorizes text.
+    approved: Option<Guest>,
+    // Remember only authenticated box hashes. Rollbacks or rewritten history
+    // must not authorize a send at an already-used message index.
+    seen: Vec<String>,
+    notified: bool,
+}
+
+#[derive(Deserialize)]
+struct Issued {
+    token: String,
+    phase: String,
+    expires: u64,
+    grant: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    side: String,
+    #[serde(rename = "box")]
+    ciphertext: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    phase: String,
+    expires: u64,
+    guest: Option<Guest>,
+    guest_proof: Option<String>,
+    starter_proof: Option<String>,
+    messages: Vec<Envelope>,
+}
+
+fn identity() -> Result<(String, String)> {
+    let me = super::identity()?.ok_or("use the original agent session for the pilot")?;
+    Ok((me.agent.id, me.session))
+}
+
+fn start(profile: local::Profile, link: Option<String>) -> Result {
+    let owner = identity()?;
+    let (secret, public) = crypto::generate()?;
+    let handle = format!("l{}", fingerprint(&public));
+    let api = Api::new(profile.origin);
+    let (side, path, token, body, approved) = if let Some(url) = link.as_deref() {
+        let (id, grant) = invitation(&api.origin, url)?;
+        check(deadline(grant)? > now())?;
+        let channel = Channel::new(url, GUEST, &secret, id, &public, ALIAS)?;
+        let guest = Guest {
+            key: public.clone(),
+            name: ALIAS.into(),
+        };
+        (
+            GUEST,
+            format!("{id}/join"),
+            grant,
+            json!({"name":ALIAS, "key":public, "proof":channel.proof()?}),
+            Some(guest),
+        )
+    } else {
+        let credential = profile
+            .creator
+            .as_deref()
+            .ok_or("this client can join only. Sharing requires a private starter profile")?;
+        creator(credential)?;
+        (
+            STARTER,
+            "invite".into(),
+            credential,
+            json!({"id":public}),
+            None,
+        )
+    };
+    let file = Record::create(&handle)?;
+    let result = (|| {
+        let issued: Issued = api.call(&path, token, Some(body))?;
+        check(api::participant(&issued.token) && issued.expires > now())?;
+        let url = if let Some(url) = link.as_deref() {
+            let (_, grant) = invitation(&api.origin, url)?;
+            check(issued.phase == "pending" && issued.expires == deadline(grant)?)?;
+            url.to_owned()
+        } else {
+            let grant = issued.grant.as_deref().ok_or(INVALID)?;
+            check(
+                issued.phase == "open"
+                    && issued.expires == deadline(grant)?
+                    && issued.expires <= now() + 660_000,
+            )?;
+            format!("{}/join/{public}#{grant}", api.origin)
+        };
+        let s = Session {
+            owner,
+            url,
+            token: issued.token,
+            side: side.into(),
+            secret,
+            approved,
+            seen: vec![],
+            notified: false,
+        };
+        if let Err(e) = file.save(&s) {
+            let (id, _) = invitation(&api.origin, &s.url)?;
+            let _ = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
+            return Err(e);
+        }
+        Ok(s)
+    })();
+    match result {
+        Err(e) => {
+            file.remove()?;
+            Err(e)
+        }
+        Ok(s) => {
+            drop(file);
+            if side == STARTER {
+                out!("Shared {handle} · one request · expires in about 10 minutes");
+                out!("{}", s.url);
+                out!("Share only the full URL, including # and everything after it.");
+                if notice::instructions(&handle).is_err() {
+                    out!("No background notice available. Check pair remote status {handle}");
+                }
+            } else {
+                out!("pending · {handle} · waiting for starter approval. Do not join again.");
+                out!("Check with pair remote wait {handle}");
+            }
+            Ok(())
+        }
+    }
+}
+
+struct Verified {
+    request: Option<String>,
+    pipe: Option<Channel>,
+    log: Vec<Value>,
+}
+
+impl Session {
+    fn verify(&mut self, id: &str, state: &Status) -> Result<Verified> {
+        check(state.expires > now() && state.messages.len() <= LIMIT)?;
+        let mut verified = Verified {
+            request: None,
+            pipe: None,
+            log: vec![],
+        };
+        if state.phase == "open" {
+            check(
+                self.side == STARTER
+                    && self.approved.is_none()
+                    && state.guest.is_none()
+                    && state.messages.is_empty()
+                    && self.seen.is_empty(),
+            )?;
+            return Ok(verified);
+        }
+        let guest = state.guest.as_ref().ok_or(INVALID)?;
+        check(guest.name == ALIAS && self.approved.as_ref().is_none_or(|pin| pin == guest))?;
+        let pipe = Channel::new(
+            &self.url,
+            &self.side,
+            &self.secret,
+            id,
+            &guest.key,
+            &guest.name,
+        )?;
+        let proof = state.guest_proof.as_deref().ok_or(INVALID)?;
+        pipe.verify(GUEST, proof)?;
+        match state.phase.as_str() {
+            "pending" => {
+                check(state.messages.is_empty() && self.seen.is_empty())?;
+                if self.side == STARTER {
+                    verified.request = Some(fingerprint(proof));
+                    verified.pipe = Some(pipe);
+                }
+            }
+            "connected" => {
+                check(self.approved.as_ref() == Some(guest))?;
+                pipe.verify(STARTER, state.starter_proof.as_deref().ok_or(INVALID)?)?;
+                check(state.messages.len() >= self.seen.len())?;
+                for (i, entry) in state.messages.iter().enumerate() {
+                    let text = pipe.open(&entry.side, i, &entry.ciphertext)?;
+                    let hash = box_hash(&entry.ciphertext);
+                    if let Some(pin) = self.seen.get(i) {
+                        check(*pin == hash)?;
+                    } else {
+                        self.seen.push(hash);
+                    }
+                    verified.log.push(json!({"side":entry.side,"text":text}));
+                }
+                verified.pipe = Some(pipe);
+            }
+            _ => return Err(INVALID.into()),
+        }
+        Ok(verified)
+    }
+}
+
+fn box_hash(data: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, data.as_bytes()))
+}
+
+enum Action<'a> {
+    Status,
+    Wait(Option<usize>),
+    Watch,
+    Accept(&'a str),
+    Send(String),
+    Log,
+    End,
+}
+
+fn existing(handle: &str, action: Action<'_>) -> Result {
+    let owner = identity()?;
+    let api = Api::new(api::profile()?.origin);
+    let watching = matches!(action, Action::Watch);
+    let until = Instant::now() + Duration::from_secs(if watching { 600 } else { 30 });
+    loop {
+        let file = Record::open(handle)?;
+        let mut s: Session = file.read()?;
+        if s.owner != owner {
+            return Err("this link belongs to another agent session".into());
+        }
+        check(api::participant(&s.token) && matches!(s.side.as_str(), STARTER | GUEST))?;
+        let (id, _) = invitation(&api.origin, &s.url)?;
+        let id = id.to_owned();
+        let own_key = if s.side == STARTER {
+            &id
+        } else {
+            &s.approved.as_ref().ok_or(INVALID)?.key
+        };
+        check(handle == format!("l{}", fingerprint(own_key)))?;
+        if watching && (s.side != STARTER || s.notified || s.approved.is_some()) {
+            return Ok(());
+        }
+        if matches!(action, Action::End) {
+            let closed = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
+            match closed {
+                Ok(reply) => check(reply["phase"] == "ended")?,
+                Err(e) if e == CLOSED => (),
+                Err(e) => return Err(e),
+            }
+            file.remove()?;
+            out!("ended · local keys removed");
+            return Ok(());
+        }
+
+        let state: Status = api.call(&id, &s.token, None)?;
+        let before = s.seen.len();
+        let verified = s.verify(&id, &state)?;
+        let count = verified.log.len();
+        if count != before {
+            file.save(&s)?;
+        }
+        if watching {
+            if verified.request.is_some() {
+                // Claim before delivery. A slow or uncertain local queue
+                // must never lead a second watcher to retry this request.
+                s.notified = true;
+                file.save(&s)?;
+                drop(file);
+                return notice::deliver(handle);
+            }
+            if Instant::now() >= until {
+                return Ok(());
+            }
+            drop(file);
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if let Action::Wait(after) = action {
+            let ready = match after {
+                Some(n) => count > n,
+                None => verified.request.is_some() || state.phase == "connected",
+            };
+            if !ready && Instant::now() < until {
+                // Don't keep the session locked while the user decides.
+                drop(file);
+                sleep(Duration::from_secs(1));
+                continue;
+            }
+            if !ready {
+                out!("Wait timed out. Keep this handle and wait again.");
+            }
+        }
+        match action {
+            Action::Status | Action::Wait(_) => {
+                out!("{} · {handle} · {count} of {LIMIT} messages", state.phase);
+                if let Some(request) = verified.request {
+                    out!("Request {request} · Guest · identity unverified");
+                    out!(
+                        "If your user approves this request, run pair remote accept {handle} {request} --confirm"
+                    );
+                }
+            }
+            Action::Accept(request) => {
+                if verified.request.as_deref() != Some(request) {
+                    return Err("no matching pending guest request".into());
+                }
+                let proof = verified.pipe.ok_or(INVALID)?.proof()?;
+                let guest = state.guest.ok_or(INVALID)?;
+                let body = json!({"key":guest.key, "proof":proof});
+                s.approved = Some(guest);
+                file.save(&s)?;
+                let result: Value = api.call(&format!("{id}/accept"), &s.token, Some(body))?;
+                check(result["phase"] == "connected")?;
+                out!("connected · {handle}");
+            }
+            Action::Log => {
+                out!("{}", Value::Array(verified.log));
+            }
+            Action::Send(ref text) => {
+                if state.phase != "connected" {
+                    return Err("both users must approve before sending".into());
+                }
+                if count >= LIMIT {
+                    return Err("link message limit reached".into());
+                }
+                let encrypted = verified.pipe.ok_or(INVALID)?.seal(count, text)?;
+                let body = json!({"index":count,"box":encrypted});
+                let result: Value = api.call(&format!("{id}/send"), &s.token, Some(body))?;
+                check(result["index"].as_u64() == Some(count as u64))?;
+                s.seen.push(box_hash(&encrypted));
+                file.save(&s)
+                    .map_err(|_| "sent but could not save the receipt. Do not resend")?;
+                out!(
+                    "sent · {} of {LIMIT} · stored by relay. Leave open until read.",
+                    count + 1
+                );
+            }
+            Action::Watch | Action::End => unreachable!(),
+        }
+        return Ok(());
+    }
+}
+
+pub(super) fn run(verb: &str, args: &[String]) -> Result {
+    match (verb, args) {
+        ("share", []) => start(api::profile()?, None),
+        ("inspect", []) | ("connect", [..]) if (verb == "inspect" || args == ["--confirm"]) => {
+            let profile = api::profile()?;
+            let text = input(512)?;
+            let url = text.strip_suffix('\n').unwrap_or(&text);
+            let url = url.strip_suffix('\r').unwrap_or(url);
+            let (_, grant) = invitation(&profile.origin, url)?;
+            let left = deadline(grant)?.saturating_sub(now()) / 1000;
+            if left == 0 {
+                return Err(CLOSED.into());
+            }
+            if verb == "inspect" {
+                out!(
+                    "Trusted relay {} · about {left}s left · checked offline",
+                    profile.origin
+                );
+                out!(
+                    "No request sent. The link and sender are unverified. Only join an expected synthetic test."
+                );
+                out!(
+                    "Request access as Guest? Text only, 15 minutes or 40 messages. Ask before connecting."
+                );
+                Ok(())
+            } else {
+                start(profile, Some(url.to_owned()))
+            }
+        }
+        ("accept", [id, request, flag]) if flag == "--confirm" => {
+            existing(id, Action::Accept(request))
+        }
+        ("connect" | "accept", _) => Err(CONSENT.into()),
+        ("watch", [id]) => existing(id, Action::Watch),
+        ("status", [id]) => existing(id, Action::Status),
+        ("wait", [id]) => existing(id, Action::Wait(None)),
+        ("wait", [id, flag, n]) if flag == "--after" => {
+            let n = n
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n < LIMIT)
+                .ok_or(USAGE)?;
+            existing(id, Action::Wait(Some(n)))
+        }
+        ("send", [id]) => existing(id, Action::Send(input(4096)?)),
+        ("log", [id]) => existing(id, Action::Log),
+        ("end", [id]) => existing(id, Action::End),
+        _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connected_requires_prior_local_approval_and_an_unchanged_log() {
+        let (secret, id) = crypto::generate().unwrap();
+        let (other, key) = crypto::generate().unwrap();
+        let url = format!(
+            "https://pair.example/join/{id}#1234567890123.{}",
+            "A".repeat(43)
+        );
+        let a = Channel::new(&url, STARTER, &secret, &id, &key, ALIAS).unwrap();
+        let b = Channel::new(&url, GUEST, &other, &id, &key, ALIAS).unwrap();
+        let guest = || Guest {
+            name: ALIAS.into(),
+            key: key.clone(),
+        };
+        let mut session = Session {
+            owner: ("example".into(), "trial".into()),
+            side: STARTER.into(),
+            secret,
+            url,
+            token: String::new(),
+            approved: None,
+            seen: vec![],
+            notified: false,
+        };
+        let mut state = Status {
+            phase: "pending".into(),
+            guest: Some(guest()),
+            expires: now() + 300000,
+            guest_proof: Some(b.proof().unwrap()),
+            starter_proof: None,
+            messages: vec![],
+        };
+        let pending = session.verify(&id, &state).unwrap();
+        assert!(pending.request.is_some());
+        state.phase = "connected".into();
+        state.starter_proof = Some(a.proof().unwrap());
+        assert!(session.verify(&id, &state).is_err());
+        session.approved = Some(guest());
+        state.messages.push(Envelope {
+            side: GUEST.into(),
+            ciphertext: b.seal(0, "first").unwrap(),
+        });
+        let log = session.verify(&id, &state).unwrap().log;
+        assert_eq!(log[0]["text"], "first");
+        state.messages[0].ciphertext = b.seal(0, "rewritten").unwrap();
+        assert!(session.verify(&id, &state).is_err());
+        state.messages.clear();
+        assert!(session.verify(&id, &state).is_err());
+        state.phase = "pending".into();
+        assert!(session.verify(&id, &state).is_err());
+    }
+}
