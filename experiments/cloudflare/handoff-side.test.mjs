@@ -26,7 +26,7 @@ function fixture(role, replies) {
       return sent(role === 'starter' ? 1 : 2)
     }
     return {
-      share: 'Shared ' + handle + ' · one request\nlink\n',
+      share: 'Shared ' + handle + ' · one request\nRead the instructions at https://pair.example/join/link and follow them.\n',
       inspect: 'checked offline', connect: 'pending · ' + handle + ' · waiting\n',
       accept: 'connected · ' + handle + '\n',
     }[verb]

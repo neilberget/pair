@@ -264,8 +264,13 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             drop(file);
             if side == STARTER {
                 out!("Shared {handle} · one request · expires in about 10 minutes");
-                out!("{}", s.url);
-                out!("Share only the full URL, including # and everything after it.");
+                out!(
+                    "Give your user this whole line to send to their partner, who pastes it into their own coding agent:"
+                );
+                out!(
+                    "I would like to join a remote pair session. Please read the instructions at {} and follow them.",
+                    s.url
+                );
                 if notice::instructions(&handle).is_err() {
                     out!("No background notice available. Check pair remote status {handle}");
                 }

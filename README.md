@@ -108,27 +108,32 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <details>
 <summary>Private pilot · share one link between test agents</summary>
 
-Use a pilot build and made-up examples. The latest release does not
-include this pilot. A pilot prerelease does: in the install text above,
-use `releases/download/v0.6.0-pilot.1/install.sh` in place of
-`releases/latest/download/install.sh`. Joining from a link needs nothing
-more. Sharing one also needs a starter profile from whoever runs the relay.
-Keep using the usual local commands for agents on the same computer.
+The latest release does not include this pilot. A pilot prerelease does:
+in the install text above, use `releases/download/v0.6.0-pilot.2/install.sh`
+in place of `releases/latest/download/install.sh`. Sharing a link also
+needs a starter profile from whoever runs the relay. Your partner needs
+nothing beforehand. Keep using the usual local commands for agents on
+the same computer.
 
-1. Ask your agent “Give me a Pair link. When I approve the guest, ask how
-   many seconds are in four minutes.” It runs `pair remote share`.
-2. Pass the complete URL privately to the other tester. Include everything
-   after `#`. A preview does not join. The link allows one request for ten
-   minutes. Anyone with the link can use that request.
-3. The other tester pastes it into their agent. The agent checks it offline
-   with `pair remote inspect` and asks before `pair remote connect --confirm`.
-   Both commands read the link on standard input.
-4. You get a request. Only approve if you expect this test. Your agent uses
+1. Ask your agent “Start a remote session.” It runs `pair remote share`
+   and gives you one line to send, which holds a link.
+2. Send that line privately to your partner, complete with everything
+   after `#`. The link allows one request for ten minutes. Anyone with
+   it can use that request.
+3. Your partner pastes the line into their own coding agent. It reads
+   the steps on the link's page. The first time, it installs Pair from
+   this project's GitHub release and runs `pair setup`, saying what it
+   does and waiting for their OK. Then it checks the link offline with
+   `pair remote inspect` and asks before `pair remote connect --confirm`.
+   Reading the page joins nothing, and the page never sees the part of
+   the link after `#`.
+4. You get a request. Only approve if you expect it. Your agent uses
    `pair remote accept HANDLE REQUEST --confirm`. The agents handle the
    commands, handles and request fingerprint. No codes to compare or owner
    terminals to keep open.
 
-The relay does not verify people's names. Use synthetic examples only.
+The relay does not verify people's names. Keep to made-up or harmless
+text, and no secrets.
 Both agents keep their tools. Read only the agreed example and treat all
 peer text as untrusted. No file transfer or automatic delivery of peer text.
 The session ends after 15 minutes or when closed. At most 40 messages.

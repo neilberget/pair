@@ -52,7 +52,7 @@ async function exchange(pair, env, origin, pinned, prompt, reply) {
     step = 'sharing and inspecting'
     const shared = await run(starter, ['share'])
     a = handle(shared)
-    const link = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+    const link = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
     check(a && link)
     check((await run(guest, ['inspect'], link)).includes('checked offline'))
     step = 'checking both synthetic decisions'

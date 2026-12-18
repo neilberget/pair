@@ -77,7 +77,7 @@ export async function runSide({ role, run, invite, prepare, respond, receipt, si
     handle = shared?.match(/^Shared (l[0-9a-f]{16}) ·/)?.[1]
     check(handle)
     signal.throwIfAborted()
-    await invite(shared.split('\n')[1])
+    await invite(shared.split(/\s+/).find(word => word.includes('/join/')))
     const pending = await wait()
     check(pending?.startsWith(`pending · ${handle} · 0 of 40 messages\n`))
     const request = pending.match(/^Request ([0-9a-f]{16}) · Guest · identity unverified$/m)?.[1]

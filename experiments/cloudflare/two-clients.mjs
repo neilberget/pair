@@ -110,8 +110,11 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
       try {
         const shared = await run('sharing', starter, ['share'])
         a = handle(shared)
-        const url = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+        const url = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
         check(a && url && /^\/join\/[a-zA-Z0-9_-]{43}#[0-9]{13}\.[a-zA-Z0-9_-]{43}$/.test(url.slice(origin.length)))
+        // The starter's agent passes on one line, which the guest pastes into their own agent.
+        check(shared.includes('\nI would like to join a remote pair session. Please read the instructions at ' +
+          url + ' and follow them.\n'))
         const link = url + '\n'
         const inspected = await run('inspecting', guest, ['inspect'], link)
         check(inspected.includes(new URL(origin).hostname))
@@ -220,7 +223,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         try {
           const shared = await run('sharing with a broken queue', owner, ['share'])
           a = handle(shared)
-          const url = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+          const url = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
           check(a && url && shared.includes(retry ? 'Watching for one request' : 'No background notice available'))
           b = handle(await run('requesting access with a broken queue', guest, ['connect', '--confirm'], url + '\n'))
           check(b)
@@ -262,7 +265,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
       try {
         const shared = await run('sharing a link for a lost join response', owner, ['share'])
         id = handle(shared)
-        const url = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+        const url = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
         check(id && url)
         faults.loseJoinResponse()
         await run('losing the join response', guest, ['connect', '--confirm'], url + '\n',

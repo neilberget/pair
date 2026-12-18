@@ -138,10 +138,13 @@ about arbitrary text, other operating systems or another person's identity.
 ## How the native flow works
 
 1. An explicit `pair remote share` uses a signed starter credential. The
-   CLI generates a fresh key and displays a URL that expires in ten minutes.
-   Pass the whole link privately. Anyone with it can take the single
+   CLI generates a fresh key and prints one line to send, holding a URL that
+   expires in ten minutes. Pass the whole line privately. Anyone with it can take the single
    request slot. If that happens, end the link and start over.
-2. The guest agent passes the original URL on standard input to
+2. The guest pastes that line into their own agent. Without Pair, the agent
+   reads the page at the URL. It lists the steps to install this release
+   from GitHub, run `pair setup` and join. The agent explains each step.
+   The guest agent passes the original URL on standard input to
    `pair remote inspect`. This checks the independently trusted origin,
    shape and apparent expiry offline. Only the service can verify the grant.
    After the guest agrees, the agent passes the same URL on standard input
@@ -173,8 +176,10 @@ about arbitrary text, other operating systems or another person's identity.
    retry end when the service is reachable. Expiry alone leaves local state.
 
 The share URL carries the public key in its path and a signed join grant
-after `#`. Browser requests receive the same static instructions for all
-well-formed invitations. No scripts, downloads, lookups or slot claims.
+after `#`. Every request for a well-formed invitation receives the same
+static instructions, as a page or as plain text. They name the installer
+of one GitHub release. The relay serves no program, script, lookup or
+slot claim. Deploy the Worker after the release its page names exists.
 The client sends the grant as a credential to the pinned relay only. It
 cannot create rooms or authorize a different join. Both endpoints check
 key-confirmation proofs bound to the entire URL and the guest key. The
