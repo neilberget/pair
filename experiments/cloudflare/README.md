@@ -2,7 +2,8 @@
 
 The Rust CLI can share one URL and request access to one invitation.
 Use disposable sessions, made-up text and clients you control. The guest
-needs a trusted build. The public Pair installer does not ship this pilot.
+needs a trusted build. The latest Pair release does not ship this pilot.
+A prerelease, tagged with a hyphen, can.
 
 Local pairing and the same-owner SSH preview operate independently of
 this service. They require no account, Node or pilot configuration.
@@ -194,7 +195,8 @@ A private build can pin its intended relay at compile time. Set
 `PAIR_LINK_ORIGIN` to the exact trusted HTTPS origin, with no trailing
 slash, before `cargo build --release --locked --bin pair`. Such a guest
 build needs no profile or account. A runtime environment variable or an
-incoming link cannot override the pin.
+incoming link cannot override the pin. The release workflow pins the
+origin in the repository variable `PAIR_LINK_ORIGIN` when one is set.
 
 Otherwise the guest needs a separately provisioned, user-owned
 `~/.config/pair/links.json` with mode 0600, containing an `origin` field.

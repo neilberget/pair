@@ -108,9 +108,12 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <details>
 <summary>Private pilot · share one link between test agents</summary>
 
-Use a trusted pilot build and two disposable test sessions. The public
-installer does not include this pilot yet. Keep using the usual local
-commands for agents on the same computer.
+Use a pilot build and made-up examples. The latest release does not
+include this pilot. A pilot prerelease does: in the install text above,
+use `releases/download/v0.6.0-pilot.1/install.sh` in place of
+`releases/latest/download/install.sh`. Joining from a link needs nothing
+more. Sharing one also needs a starter profile from whoever runs the relay.
+Keep using the usual local commands for agents on the same computer.
 
 1. Ask your agent “Give me a Pair link. When I approve the guest, ask how
    many seconds are in four minutes.” It runs `pair remote share`.

@@ -1,5 +1,5 @@
 # Tests PRs and pushes to main. A tag such as v0.4.0 also makes a release, whose install.sh
-# carries the version and the checksums of the programs built here.
+# carries the version and the checksums of the programs built here. A tag with a hyphen makes a prerelease.
 name: build
 on:
   push:
@@ -32,6 +32,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      # The link pilot's relay, if this repository names one. The tests above stay without it.
+      - if: vars.PAIR_LINK_ORIGIN != ''
+        run: echo "PAIR_LINK_ORIGIN=$LINK_ORIGIN" >> "$GITHUB_ENV"
+        env:
+          LINK_ORIGIN: ${{ vars.PAIR_LINK_ORIGIN }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       # The tests again, on the program people get. macOS runs Intel ones through Rosetta.
       - run: PAIR_BIN="$PWD/target/${{ matrix.target }}/release/pair" cargo test --locked --test cli
@@ -64,6 +69,9 @@ jobs:
         if: ${{ !github.event.repository.private }}
         with:
           subject-path: dist/*
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes -R "$GITHUB_REPOSITORY"
+      # A tag with a hyphen, such as v0.6.0-pilot.1, is a prerelease: `latest` keeps pointing at the last full one.
+      - run: |
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes "$kind" -R "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
