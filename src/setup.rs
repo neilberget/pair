@@ -17,7 +17,7 @@ use crate::agents::{self, Agent, Setup, fill};
 use crate::store::{self, at};
 use crate::{Args, Result, env};
 
-/// Not `more` (the user decides that), not `setup`, and never bare `pair`.
+/// Leave remote authorization, the budget, setup and bare pair to the user.
 const VERBS: [&str; 8] = ["start", "join", "say", "listen", "log", "status", "end", "agents"];
 
 const SKILL: &str = include_str!("../skill/pair/SKILL.md");
@@ -225,7 +225,8 @@ fn add(dry: bool, only: &[String]) -> Result {
     out!(
         "\nWith these rules an agent can, without asking you: open another agent and give it a task, and\n\
          exchange messages with it. The other agent works under its own permissions, and what it reads may go\n\
-         to its AI provider. Not included: raising the message limit (pair more) and pair setup."
+         to its AI provider. In a remote test, say can send text to another computer you approve.\n\
+         The rules exclude pair remote, pair more and pair setup."
     );
     match (dry, changes) {
         (_, 0) if left == 0 => out!("\nEverything is in place."),

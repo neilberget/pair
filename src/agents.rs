@@ -18,7 +18,7 @@ pub enum Wake {
 pub struct Agent {
     pub id: String,
     pub name: String,
-    session_env: Option<String>,
+    pub session_env: Option<String>,
     program: Option<String>,
     #[serde(default)]
     open: Vec<String>,
@@ -114,9 +114,9 @@ impl Agent {
         self.push.iter().map(|a| fill(a, &values)).collect()
     }
 
-    pub fn listen(&self, command: &str, partner: &str) -> String {
+    pub fn listen(&self, command: &str, partner: &str, session: &str) -> String {
         let text = self.listen.as_deref().unwrap_or(LISTEN);
-        fill(text, &[("command", command), ("partner", partner)])
+        fill(text, &[("command", command), ("partner", partner), ("session", &crate::quote(session))])
     }
 
     fn program(&self) -> &str {

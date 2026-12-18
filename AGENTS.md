@@ -8,8 +8,8 @@ person's computer or network belongs in it.
 ## Commands
 
 ```bash
-cargo test                                     # 4 unit tests, the rest run the real command
-cargo clippy --all-targets -- -D warnings      # CI refuses warnings
+cargo test --workspace                         # unit tests and real CLI tests
+cargo clippy --workspace --all-targets -- -D warnings      # CI refuses warnings
 scripts/dev-install.sh                         # build, install to ~/bin, link the skill
 ```
 
@@ -24,11 +24,27 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - `src/setup.rs`: `pair setup`, which edits other programs' settings
 - `src/rex.rs`: opening a pane in the Rex terminal, and finding our own
 - `src/store.rs`: the files in `~/.local/state/pair/` (layout at the top) and locks
+- `src/remote/`: same-owner Unix socket and encrypted tests. Keep its snapshot,
+  session checks and wake receipts separate from ordinary local pairs.
+  `route.rs` checks saved routes and `selection.rs` offers fresh preparations.
+  `bridge/repeat.rs` waits for another task in the same owner terminals.
+  Only a fresh invitation, private verification and both approvals can connect it.
+- `wire/`: bounded routing packets and TLS client. `relay/`: separate
+  loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
+  The relay must never need an invitation or an application decryption key.
+  For two computers the owner forwards a local port over SSH. Both clients
+  still dial only IPv4 loopback. Forwarded joins use only `ca.der` and a
+  local port. Never copy the relay directory or `create.key`.
 - `skill/pair/SKILL.md`: what agents are told. Also compiled into the program
 - `install.sh`: template of the public installer. It refuses to run until
   `scripts/stamp-installer.sh` has filled in a version and checksums
 - `tests/cli.rs`: each test has its own home folder in `/tmp`, with stand-ins
   for `codex`, `rex`, `ps` and `lsof`. No real agent is started
+- `tests/support/remote.rs`: two temporary homes and foreground bridges.
+  `tests/support/loopback.rs` adds a relay with a temporary CA and simulated
+  owner prompts. `tests/support/forwarded.rs` models the tunnel with a TCP
+  forwarder. Tests need Unix sockets, loopback TCP and pseudoterminals.
+  Never enter real owner approvals or paste invitations into agent context.
 
 ## Decisions to keep
 
@@ -37,7 +53,7 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - **Never type into a terminal.** A message must not be able to answer a
   permission prompt. Trust and permission prompts are the user's to answer.
 - **The 40-message limit is the user's.** `pair more` and `pair setup` stay out of
-  the rules setup writes, and so does bare `pair`.
+  the rules setup writes, as do `pair remote` and bare `pair`.
 - **Allowed commands stay narrow.** Agents run them without asking, outside
   Codex's sandbox. So `say --file` takes only the user's own files in a temporary
   folder, and `log --pair` only pairs the session was in. A new command or option
@@ -69,7 +85,7 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 - Changes to waking, panes or the skill also need a live try with real agents:
   the tests cannot show that a model follows the text. Start them in a folder they
   already trust.
-- Linux differs enough to matter (musl, newer lints). CI covers it on every push.
+- Linux differs enough to matter (musl, newer lints). CI covers it on PRs, main pushes and tags.
 
 ## Releasing
 

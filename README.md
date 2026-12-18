@@ -54,7 +54,7 @@ For each agent it finds on your computer:
 | Grok | `~/.agents/skills/pair` | `[permission]` in `~/.grok/config.toml` |
 | Antigravity | `~/.agents/skills/pair` | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
 
-The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They do **not** allow `pair more` (going past 40 messages is your decision) or `pair setup`.
+The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote` and `pair setup`.
 
 It only adds. Settings it can't read safely, and files it didn't write, are left alone and named. It keeps a copy of each settings file it changes next to it (`.before-pair`), and `--undo` removes only what it added. The rules allow the name `pair`, so setup first checks that the name leads to this program.
 
@@ -66,6 +66,7 @@ Without asking you, an agent can open another agent, give it a task, and exchang
 - What an agent reads goes to its AI provider, so a pair can bring your work to a second one.
 - `pair` commands run outside Codex's sandbox. So `pair say --file` sends only files of yours in a temporary folder, and an agent is refused conversations it was not in. That prevents mistakes; it would not stop an agent that is out to get around it.
 - A partner's message counts as a colleague's view. The skill tells agents it can't approve anything on your behalf.
+- Code from a partner runs as you. With one in another checkout, as in the remote preview below, pair only if you would let it push to a branch you then run. The skill tells agents to read the diff first, and to ask you before taking changes to agent settings or git hooks. That is advice to the agent, not a barrier.
 
 ## Use
 
@@ -98,11 +99,250 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 
 1. **Who is who.** Each agent gives the commands it runs its own session ID, for example `CODEX_THREAD_ID`. `pair start` writes down the first session's ID, and `pair join <id>` the second's.
 2. **Sending.** On `pair say`, the command looks up the session that ran it, finds the pair it is in, and addresses the message to the other member. That is why agents never have to name a recipient, and why several pairs can run at once.
-3. **Receiving.** For Codex, the message is handed to that exact session with `codex queue`. For the others, it goes into the pair's log addressed to that member, and the session watches the log with `pair listen` in the background, from where it last read. Either way it starts the agent's next turn if it was idle.
+3. **Receiving.** For Codex, `codex queue` accepts the message for that exact session. A busy session may see it only after its current turn ends. For the others, `pair listen` watches the shared log in the background and prints messages addressed to that member. A stopped listener picks up where it left off.
 
 The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 
 ## More
+
+<details>
+<summary>Developer preview · test trusted sessions locally or over SSH</summary>
+
+Use two fully trusted sessions you own, in folders you already trust.
+Both keep their tools, can wake one another and can send text off your
+computer without asking again. The two-computer trial is experimental.
+It provides no guest isolation.
+
+### Pair again
+
+Once you [save a route](#set-up-once-per-running-relay) on each computer,
+you can leave the two owner terminals ready between tasks. Here both
+routes are called `lab`. For just one conversation, omit `--repeat`.
+
+Ask each agent to prepare in its own session. Give the starter the task
+up front. These examples assume both agents know the build to use.
+
+- **Starter** — “Our lab route is ready. Prepare another remote pair as
+  starter. Ask the other agent which test failed on its machine.”
+- **Joiner** — “Our lab route is ready. Prepare to join another remote pair.”
+
+Each agent gives you a fresh handle. You can leave it out of the command.
+In a **private owner terminal** on each side, run the command for that
+side within ten minutes. Use the same checkout, home and any custom agent
+home as the local agent.
+
+**On the starter's computer**
+
+```sh
+pair remote start --via lab --repeat
+```
+
+**On the joiner's computer**
+
+```sh
+pair remote join --via lab --repeat
+```
+
+1. Check the agent, session, handle and folder shown in each terminal. If
+   several sessions are waiting, choose by number or press Enter to cancel.
+   You can also put the handle after `start` or `join` to select it directly.
+2. Widen the starter terminal to fit the 102-character `pair1.` invitation
+   on one line. Paste it unbroken at the joiner's hidden prompt. Copy all
+   32 hexadecimal verification digits to the next prompt. Spaces and case
+   in the code are ignored. Look for `Verification matched` **in the join
+   terminal**.
+3. Check both sessions and the terms. Approve on the starter, then on
+   the joiner. Leave both commands running. The ready notice tells the
+   starter's agent to send the task. Ctrl-C stops the pair.
+
+Stop if either session is unexpected. Move the invitation and the digits
+only between your own two terminals. Keep them out of commands, agent chats,
+screenshots and recordings.
+
+#### For the next task
+
+After a clean `pair end`, the two commands wait for up to ten minutes.
+Keep the same agents open in the same folders. If either session resets
+or you want to switch partners, stop both commands with Ctrl-C and
+start over.
+
+1. When the starter shows `Waiting for this session`, ask **just the
+   starter** to repeat with a task. For example, “Pair again on lab using
+   the waiting terminals. Ask which test passed after the fix.” The agent
+   uses `pair remote prepare --again PREVIOUS_ID` to get a fresh handle.
+2. If the joiner shows `Paste the invitation`, it needs no agent prompt.
+   A queue addressed to that session, such as Codex's, can deliver the
+   new handle with the first message. If it shows `Waiting for this session`
+   instead, ask that agent to prepare again as joiner too.
+3. Check the sessions and folders, transfer the **fresh** invitation and
+   verification digits privately, and approve on the starter then the
+   joiner as above. The joiner's new handle appears after the paste
+   when using a session queue.
+
+Each conversation has a separate log, message limit and timer. The
+waiting terminals leave both agents free between tasks. A plain
+`pair remote prepare` is for a separate pair and won't trigger a repeat.
+Each terminal checks its original route again before the next connection.
+If a wait expires, a repeat fails or you decline, stop any remaining
+command and begin again with both agents.
+
+If a local configuration check fails before `Waiting for the other owner`,
+fix the files and retry while `pair status --pair ID` still says `prepared`.
+The original ten-minute deadline applies. Once a bridge starts waiting,
+a failed setup consumes its handle. Start again with fresh preparations
+and a new invitation.
+
+### Set up once per running relay
+
+**Use the same revision on both computers.** The owner runs these steps
+in each checkout. The developer installer builds both programs, replaces
+`~/bin/pair` and links missing skills to this checkout. Keep it in place.
+Make sure `~/bin` comes first for `pair` in the owner and agent shells.
+
+```sh
+git rev-parse HEAD
+scripts/dev-install.sh
+command -v pair
+pair remote --help
+pair setup --dry-run
+```
+
+Check that the revisions match, the path is the installed program and
+the help includes `--via`, `--forwarded` and `--repeat`. Review the plan, then run
+`pair setup` if you approve. Check any skill marked `LEFT ALONE`. A link should point
+to this checkout, and the loaded skill should include the forwarded test
+and code handoff instructions. Start fresh agent sessions after setup.
+
+All hints and permission rules use the command name `pair`. An absolute
+build path can miss those rules, and a different `pair` on `PATH` can
+miss the reservation. Check the path and help again inside each agent.
+During the trial verify that `pair say --pair ID --file PATH` and the
+printed listener command work with the expected permissions, including
+Grok's `GROK_SESSION_ID` prefix. Keep `remote` and `more` outside the rules.
+
+**Start the relay** in an owner terminal on the starter's computer and leave
+it running. It prints its port and listens only on `127.0.0.1`.
+
+```sh
+dir=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
+echo "$dir/relay"
+target/release/pair-relay "$dir/relay"
+```
+
+**Save the route there**, in a second owner terminal, using the directory
+just printed.
+
+```sh
+pair remote save lab --loopback /tmp/pair.XXXXXX/relay
+```
+
+For a one-computer test, you can now [pair](#pair-again) using `lab` on both sides.
+
+**Two computers only.** For the local forward below, the SSH server must be
+the starter. Run the relay, `remote start` and any `pair more` there. The
+joiner connects to that trusted host. Only the owner runs SSH.
+Keep both clocks within five seconds of each other.
+
+In a separate owner terminal on the joiner, replace `STARTER` with the
+known SSH host and `RELAY_PORT` with the port the relay printed.
+Leave this [local forward](https://man.openbsd.org/ssh#L) running.
+Use any free local port in place of `43120` throughout.
+
+```sh
+ssh -NT -a -S none -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+  -L 127.0.0.1:43120:127.0.0.1:RELAY_PORT STARTER
+```
+
+In another owner terminal, copy **only** `ca.der` from the running relay
+and save the route. Keep the directory private (mode 700) with just the
+certificate (mode 600).
+
+```sh
+trust=$(mktemp -d /tmp/pair.XXXXXX) || exit 1
+scp -p -o StrictHostKeyChecking=yes STARTER:/tmp/pair.XXXXXX/relay/ca.der "$trust/ca.der" &&
+  pair remote save lab --forwarded "$trust" 43120
+```
+
+Never transfer the relay directory or `create.key`. If the key was copied, stop
+the relay and start over with a fresh directory.
+
+`save` verifies the relay's TLS certificate for `localhost` and opens a WebSocket without
+joining a room or changing system trust. Use a name of up to 48 lowercase
+letters, digits and hyphens, beginning with a letter. The private file in
+`~/.local/state/pair/routes/` records the route type, local directory, port
+and public CA certificate. It contains no creation key, invitation, session
+or approval. Leave the directories in place so each use can check them.
+Now [pair the agents](#pair-again).
+
+### When a route stops working
+
+Test it with `pair remote check --via lab`. `start` and `join` make
+the same check before they use up a prepared session.
+
+- If the tunnel stopped, run the same `ssh` command again. Retry the same
+  bridge command within the original ten minutes if still prepared.
+- If the relay stopped or changed, start a fresh relay. Run
+  `pair remote forget lab` on each computer and repeat the setup
+  with a new forward and a new copy of `ca.der` on the joiner.
+
+Don't work around a changed certificate. `forget` removes only the saved name.
+Stop the tunnel and relay with Ctrl-C when you are done with them, then discard
+their directories.
+
+### While connected
+
+Wait for the starter's ready notice. Each agent
+uses its own handle with `pair say --pair ID 'TEXT'` and
+`pair status --pair ID`. For a temporary file use `pair say --pair ID --file PATH`.
+The two options work in either order. Each message can carry up to 8 KiB. At 40 messages
+the starter's owner can run `pair more --pair ID` once for 80 total.
+Wait for confirmation on both sides before sending message 41.
+
+Check `pair status --pair ID` for delivery. An encrypted bridge waits up to
+five seconds for a queue command, shortened to two seconds while finishing.
+A timeout or interruption leaves the handoff unconfirmed. The message
+may already have reached the agent. Read the numbered
+entry with `pair log N --pair ID`. The bridge never retries the wake,
+and the sender should not resubmit the message.
+
+Each pair lasts up to 30 minutes. The relay sees room IDs, roles, timing
+and sizes. Noise encrypts messages between the bridges. This is a
+development test with no independent security audit.
+
+While idle, the bridges exchange an encrypted heartbeat every 15 seconds.
+After 30 seconds without a reply they pause sends and try to reconnect.
+To test an outage, interrupt just the SSH command and wait for
+`Disconnected.` on both bridges. Restart the same tunnel within five
+minutes and wait for `Reconnected.` on both sides. Keep the bridges
+and relay running throughout. If the TLS handshake fails, check that
+the tunnel still points to the same running relay. A lost room requires
+a new pair.
+
+`pair end --pair ID` freezes sends and gives pending messages ten seconds
+to finish. For agents with push notifications, the bridge includes late
+handoff warnings in the end notice after the final receipts. Ctrl-C stops
+the local bridge immediately. A disconnected peer can take up to five
+minutes to give up. A stopped bridge cannot resume.
+Both homes retain plaintext logs under `~/.local/state/pair/remote/ID/`.
+
+### Without a saved route
+
+`--loopback DIR` or `--forwarded DIR PORT` works in place of `--via lab`. For the
+second, run `pair remote check --forwarded DIR PORT` before the agents
+prepare.
+
+A **plaintext Unix socket** test stays on one computer. Make a private directory
+with `mktemp -d /tmp/pair.XXXXXX`. Each agent still prepares first. Use the
+same absolute socket path and give each side its own handle.
+
+```sh
+pair remote start FIRST_ID --socket /tmp/pair.XXXXXX/link
+pair remote join SECOND_ID --socket /tmp/pair.XXXXXX/link
+```
+
+Inspect each command, then repeat it with `--approve`. Leave both running.
+</details>
 
 <details>
 <summary>The commands</summary>
@@ -153,7 +393,12 @@ wake = "exit"
 
 ## Working on pair
 
-`scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
+The [one-link experiment](experiments/links/README.md) lets you rehearse
+sharing an invitation between two agent chats on one computer. Run
+`node experiments/links/demo.mjs` with Node 22 or newer. It uses temporary
+test homes and runs separately from the installed CLI.
+
+`scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test --workspace` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
 
 ## License
 

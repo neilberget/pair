@@ -1,4 +1,4 @@
-# Tests every push. A tag such as v0.4.0 also makes a release, whose install.sh
+# Tests PRs and pushes to main. A tag such as v0.4.0 also makes a release, whose install.sh
 # carries the version and the checksums of the programs built here.
 name: build
 on:
@@ -27,8 +27,11 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # ring includes C code. Use the native musl compiler for each Linux runner.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked --target ${{ matrix.target }}
       # The tests again, on the program people get. macOS runs Intel ones through Rosetta.
       - run: PAIR_BIN="$PWD/target/${{ matrix.target }}/release/pair" cargo test --locked --test cli

@@ -14,6 +14,7 @@ macro_rules! out {
 
 mod agents;
 mod process;
+mod remote;
 mod rex;
 mod setup;
 mod store;
@@ -57,10 +58,13 @@ is typed into a terminal, so a message can never answer a permission prompt.
                          give the agents on this computer the pair skill, and let
                          them run the commands above except `more` without asking
   pair setup --undo      take back what setup added
+  pair remote --help     test trusted sessions locally or over your SSH tunnel.
+                         Remote commands require separate approval.
 
   --pair ID    use this pair (also reads the log of one that has ended)
   --as NAME    for an agent pair does not recognise: who you are, on every command
-               With start and say, options go before the text.
+               With start and say, options go before the text. For a file,
+               --pair ID can go before or after --file PATH.
 ";
 
 const RULES: &str = "\
@@ -93,19 +97,14 @@ struct Args {
 impl Args {
     fn new(rest: Vec<String>, text: bool) -> Result<Args> {
         let mut a = Args { rest, text, pair: None, named_as: None };
-        // Either order, also before a text.
-        loop {
-            let before = a.rest.len();
-            if let Some(id) = a.value("--pair")? {
-                a.pair = Some(id);
-            }
-            if let Some(name) = a.value("--as")? {
-                a.named_as = Some(name);
-            }
-            if a.rest.len() == before {
-                return Ok(a);
+        a.pair = a.value("--pair")?;
+        a.named_as = a.value("--as")?;
+        for name in ["--pair", "--as"] {
+            if a.position(name).is_some() {
+                return Err(format!("use {name} only once"));
             }
         }
+        Ok(a)
     }
 
     fn position(&self, name: &str) -> Option<usize> {
@@ -117,7 +116,10 @@ impl Args {
             if a == name {
                 return Some(i);
             }
-            i += if ["--with", "--where", "--beside"].contains(&a.as_str()) { 2 } else { 1 };
+            i += match a.as_str() {
+                "--pair" | "--as" | "--file" | "--with" | "--where" | "--beside" => 2,
+                _ => 1,
+            };
         }
         None
     }
@@ -160,6 +162,9 @@ fn place(m: &Meta, me: &Me) -> Option<usize> {
 
 /// This session's open pair, or None. A session is in one pair at a time.
 fn active(me: &Me) -> Result<Option<Pair>> {
+    if let Some(id) = remote::reserved(me)? {
+        return Err(format!("this session is reserved for {id}. Use --pair {id} on each command"));
+    }
     let mut hits: Vec<_> =
         store::open_pairs()?.into_iter().filter(|(_, m)| place(m, me).is_some()).collect();
     let exact = |m: &Meta| m.members.iter().any(|x| x.session == me.session);
@@ -239,7 +244,7 @@ fn briefing(me: &Me, m: &Meta, place: usize, partner: &str) -> String {
             }
             format!(
                 "{}\nDo this first: it is how you hear from {partner}. Messages sent while it is not running are kept.",
-                me.agent.listen(&listen, partner)
+                me.agent.listen(&listen, partner, &me.session)
             )
         }
     };
@@ -343,6 +348,9 @@ fn quote(word: &str) -> String {
 }
 
 fn join(args: Args) -> Result {
+    if args.rest.len() + usize::from(args.pair.is_some()) > 1 {
+        return Err("usage: pair join ID".into());
+    }
     let me = args.me()?;
     let _registry = store::registry_lock()?;
     let p = Pair::open(args.first().or(args.pair.as_deref()).ok_or("which pair? pair join ID")?)?;
@@ -397,9 +405,15 @@ fn say(args: Args) -> Result {
     let (p, m, _, me) = mine(&args)?;
     current(&m)?;
     let text = match args.first() {
+        Some(s) if (s.starts_with("--pair=") || s.starts_with("--file="))
+            && (args.rest.len() > 1 || !s.contains(char::is_whitespace)) => {
+            return Err("use --pair ID and --file PATH".into());
+        }
         Some("--file") => {
-            let path = args.rest.get(1).ok_or("which file? pair say --file PATH")?;
-            message_file(path)?
+            let [_, path] = args.rest.as_slice() else {
+                return Err("usage: pair say [--pair ID] --file PATH".into());
+            };
+            message_file(path, false)?
         }
         Some("-") if args.rest.len() == 1 => {
             let mut s = String::new();
@@ -467,7 +481,10 @@ fn say(args: Args) -> Result {
 
 /// Agents are allowed to run `pair say` without asking, so it should not be a way to
 /// pass on any file. This catches mistakes; it is no wall against a hostile agent. A partner shares the folder: for a file there, naming it will do.
-fn message_file(path: &str) -> Result<String> {
+fn message_file(path: &str, remote: bool) -> Result<String> {
+    if path.starts_with("--") {
+        return Err("--file needs a path. Prefix a filename starting with -- with ./".into());
+    }
     const LIMIT: u64 = 256 * 1024;
     let bad = |e: std::io::Error| format!("could not read {path}: {e}");
     let real = fs::canonicalize(path).map_err(bad)?;
@@ -480,10 +497,16 @@ fn message_file(path: &str) -> Result<String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let own = m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() };
     if !own || !store::temp_folders().iter().any(|dir| real.starts_with(dir)) {
+        if remote {
+            return Err("--file needs your own regular file in a temporary folder such as /tmp".into());
+        }
         return Err(format!(
             "--file only sends a message you wrote to a temporary folder such as /tmp, and {path} is not one. \
              If your partner should read that file, send its path"
         ));
+    }
+    if remote && m.len() > remote::MAX_TEXT as u64 {
+        return Err("remote message exceeds 8 KiB. Send a shorter excerpt".into());
     }
     if m.len() > LIMIT {
         return Err(format!("{path} is too long for a message. Send its path instead"));
@@ -680,12 +703,21 @@ fn run(args: Vec<String>) -> Result {
     match args.first().map(String::as_str) {
         Some("start") => start(text(rest)?),
         Some("join") => join(options(rest)?),
-        Some("say") => say(text(rest)?),
-        Some("listen") => listen(options(rest)?),
-        Some("log") => log(options(rest)?),
-        Some("status") => status(options(rest)?),
-        Some("more") => more(options(rest)?),
-        Some("end") => end(options(rest)?),
+        Some("remote") => remote::run(rest),
+        Some(verb @ ("say" | "listen" | "log" | "status" | "more" | "end")) => {
+            let args = Args::new(rest, verb == "say")?;
+            if args.pair.as_deref().is_some_and(remote::is_id) {
+                return remote::command(verb, args);
+            }
+            match verb {
+                "say" => say(args),
+                "listen" => listen(args),
+                "log" => log(args),
+                "status" => status(args),
+                "more" => more(args),
+                _ => end(args),
+            }
+        }
         Some("agents") => list_agents(),
         Some("setup") => setup::run(options(rest)?),
         Some("-V" | "--version") => {
@@ -730,6 +762,11 @@ mod tests {
         let a = Args::new(words("--as kimi --pair ab12 use --pair and --as here"), true).unwrap();
         assert_eq!((a.named_as.as_deref(), a.pair.as_deref()), (Some("kimi"), Some("ab12")));
         assert_eq!(a.rest.join(" "), "use --pair and --as here");
+        for input in ["--file msg --as kimi --pair ab12", "--pair ab12 --as kimi --file msg"] {
+            let a = Args::new(words(input), true).unwrap();
+            assert_eq!((a.named_as.as_deref(), a.pair.as_deref()), (Some("kimi"), Some("ab12")));
+            assert_eq!(a.rest, ["--file", "msg"]);
+        }
         let a = Args::new(words("2 --pair ab12"), false).unwrap();
         assert_eq!((a.pair.as_deref(), a.first()), (Some("ab12"), Some("2")));
     }

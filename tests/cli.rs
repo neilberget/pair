@@ -615,6 +615,38 @@ fn help() {
 }
 
 #[test]
+fn ambiguous_file_sends_do_not_fall_back_to_the_local_pair() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, CODEX);
+    fs::write(w.home.join("msg"), "private").unwrap();
+    fs::write(w.home.join("--pair"), "private").unwrap();
+    for args in [
+        &["say", "--file", "msg", "--pair"][..],
+        &["say", "--file", "--pair"],
+        &["say", "--file=msg", "--pair=abcdef"],
+        &["say", "--file", "msg", "extra", "--pair", "abcdef"],
+        &["say", "--pair", "abcdef", "--file", "msg", "--pair", &id],
+        &["say", "--file", "msg", "--pair=abcdef"],
+        &["say", "--pair=abcdef", "--file", "msg"],
+    ] {
+        assert_ne!(w.run(CLAUDE, args).code, 0, "{args:?}");
+    }
+    assert!(w.read("codex-calls").is_empty());
+    assert!(w.ok(CLAUDE, &["log"]).is_empty());
+}
+
+#[test]
+fn option_like_text_and_explicit_file_paths_still_work() {
+    let w = World::new();
+    w.pair(CLAUDE, CODEX);
+    w.ok(CLAUDE, &["say", "--pair=abc is wrong"]);
+    fs::write(w.home.join("--pair"), "file contents").unwrap();
+    w.ok(CLAUDE, &["say", "--file", "./--pair"]);
+    let log = w.ok(CLAUDE, &["log"]);
+    assert!(log.contains("--pair=abc is wrong") && log.contains("file contents"));
+}
+
+#[test]
 fn only_a_message_file_can_be_sent() {
     let w = World::new();
     w.pair(CLAUDE, CODEX);
@@ -688,6 +720,29 @@ const CLAUDE_SETTINGS: &str = ".claude/settings.json";
 const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 
 #[test]
+fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
+    let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+    assert_eq!(w.setup(&[]).code, 0);
+    for root in [".agents", ".claude"] {
+        let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
+        for snippet in ["command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+            assert!(skill.contains(snippet), "{root}: missing {snippet}");
+        }
+    }
+    let codex = w.read(".codex/rules/pair.rules");
+    assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
+    for verb in ["say", "listen", "log", "status", "end"] {
+        assert!(codex.contains(&format!("pattern=[\"pair\", \"{verb}\"]")));
+        assert!(w.read(AGY_SETTINGS).contains(&format!("command(pair {verb})")));
+        for file in [CLAUDE_SETTINGS, ".grok/config.toml"] {
+            assert!(w.read(file).contains(&format!("Bash(pair {verb} *)")));
+        }
+    }
+    let out = w.ok(GROK, &["remote", "prepare"]);
+    assert!(out.contains("GROK_SESSION_ID=grok-1 pair listen --pair r"));
+}
+
+#[test]
 fn setup_shows_then_adds_then_takes_back() {
     let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
     let claude = "{\n    \"model\": \"x\",\n    \"permissions\": {\n        \"deny\": [\n            \"Read(.env)\"\n        ],\n        \"allow\": [\n            \"Bash(ls *)\"\n        ]\n    },\n    \"a\": 1.50\n}";
@@ -722,6 +777,7 @@ fn setup_shows_then_adds_then_takes_back() {
     for (file, text) in w.files() {
         if !file.contains("skills/") && !file.contains("state/") {
             assert!(!text.contains("pair more") && !text.contains("\"more\"") && !text.contains("pair setup *"), "{file}");
+            assert!(!text.contains("pair remote") && !text.contains("\"remote\""), "{file}");
         }
     }
 
@@ -930,4 +986,55 @@ fn the_record_overwrites_no_other_file() {
     assert_eq!(w.setup(&[]).code, 0);
     assert_eq!(w.read("precious"), "mine");
     assert!(w.setup(&["--undo"]).out.contains("Done."));
+}
+
+#[path = "support/remote.rs"]
+mod remote;
+
+#[test]
+fn loopback_is_explicit_and_owner_only() {
+    let w = World::new();
+    let help = w.ok(PLAIN, &["remote", "--help"]);
+    assert!(help.contains("--loopback DIR") && help.contains("--socket PATH"));
+    assert!(help.contains("--forwarded DIR PORT"));
+    let check = ["remote", "check", "--forwarded", "/tmp", "42000"];
+    assert!(w.run(CODEX, &check).err.contains("owner terminal"));
+    assert!(w.run(PLAIN, &check).err.contains("terminal"));
+    for verb in ["start", "join"] {
+        for options in [&["--loopback", "/tmp"][..], &["--forwarded", "/tmp", "42000"]] {
+            let args = [&["remote", verb, "rabc123"][..], options].concat();
+            assert!(w.run(CODEX, &args).err.contains("owner terminal"));
+            assert!(w.run(PLAIN, &args).err.contains("terminal"));
+            assert_ne!(w.run(CODEX, &[&[verb][..], options].concat()).code, 0);
+        }
+    }
+}
+
+#[test]
+fn saved_routes_are_owner_only_even_without_a_handle() {
+    let w = World::new();
+    let help = w.ok(PLAIN, &["remote", "--help"]);
+    for command in ["remote save", "remote check --via", "remote forget", "--via NAME", "--repeat", "prepare --again"] {
+        assert!(help.contains(command), "missing {command} in remote help");
+    }
+    for args in [
+        &["remote", "save", "desk", "--loopback", "/tmp"][..],
+        &["remote", "save", "desk", "--forwarded", "/tmp", "42000"],
+        &["remote", "check", "--via", "desk"],
+        &["remote", "forget", "desk"],
+        &["remote", "start", "--via", "desk"],
+        &["remote", "join", "--via", "desk"],
+        &["remote", "start", "--via", "desk", "--repeat"],
+        &["remote", "join", "--via", "desk", "--repeat"],
+        &["remote", "start", "rabc123", "--via", "desk"],
+        &["remote", "join", "rabc123", "--via", "desk"],
+    ] {
+        for agent in [CLAUDE, CODEX, GROK, AGY] {
+            let out = w.run(agent, args);
+            assert_eq!(out.code, 1, "{args:?}: {out:?}");
+            assert!(out.err.contains(agent[0].0) && out.err.contains("owner terminal"), "{args:?}: {out:?}");
+        }
+        let out = w.run(PLAIN, args);
+        assert!(out.code == 1 && out.err.contains("interactive terminal"), "{args:?}: {out:?}");
+    }
 }

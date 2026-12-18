@@ -13,7 +13,7 @@
 #   "lines"    it runs `pair listen`, and is woken by every line of output
 #   "exit"     it runs `pair listen --once`, and is woken when that ends
 # listen       for lines and exit: how to start that, in the agent's own terms:
-#              {command}, {partner}
+#              {command}, {partner}, {session} (shell quoted)
 #
 # shared_shell true if its shells can carry another pane's variables
 #
@@ -70,7 +70,8 @@ name = "Grok"
 session_env = "GROK_SESSION_ID"
 open = ["grok", "{prompt}"]
 wake = "lines"
-listen = "Start your monitor tool: command `{command}`, persistent true, description `messages from {partner}`."
+# The monitor can start without the session variable set by the normal shell.
+listen = "Start your monitor tool: command `GROK_SESSION_ID={session} {command}`, persistent true, description `messages from {partner}`."
 
 [agent.setup]
 home = "~/.grok"
