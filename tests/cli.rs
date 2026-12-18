@@ -725,7 +725,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
-        for snippet in ["command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+        for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
     }
@@ -1037,4 +1037,81 @@ fn saved_routes_are_owner_only_even_without_a_handle() {
         let out = w.run(PLAIN, args);
         assert!(out.code == 1 && out.err.contains("interactive terminal"), "{args:?}: {out:?}");
     }
+}
+
+#[test]
+fn local_pairing_ignores_even_a_broken_link_profile() {
+    let w = World::new();
+    let dir = w.home.join(".config/pair");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("links.json"), "broken synthetic profile").unwrap();
+    assert_ne!(w.run(CLAUDE, &["remote", "share"]).code, 0);
+    w.pair(CLAUDE, CODEX);
+    w.ok(CLAUDE, &["say", "local only"]);
+    assert!(w.ok(CODEX, &["log"]).contains("local only"));
+    w.ok(CODEX, &["end"]);
+    assert!(!w.state().join("links").exists());
+}
+
+#[test]
+fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
+    let w = World::new();
+    let help = w.ok(CLAUDE, &["remote", "--help"]);
+    assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
+    assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
+    assert!(help.contains("pair remote send HANDLE <<'PAIR'"));
+    assert!(help.contains("share --again HANDLE") && help.contains("only the other side's unread messages"));
+    assert!(help.contains("the other side's text"));
+    assert!(help.contains("ask the starter to close that link"));
+    assert!(help.contains("check pair remote log HANDLE. Do not resend."));
+    assert!(help.contains("clean-links --confirm"));
+}
+
+#[test]
+fn pilot_link_inspection_is_offline_and_join_requires_consent() {
+    let w = World::new();
+    let origin = option_env!("PAIR_LINK_ORIGIN").unwrap_or("https://links.example");
+    let dir = w.home.join(".config/pair");
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("links.json");
+    fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
+    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+    let key = "A".repeat(43);
+    let url = format!("{origin}/join/{key}#9999999999999.{key}");
+    let inspect = |text: &str| {
+        let mut child = w.command(CLAUDE, &["remote", "inspect"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        let out = String::from_utf8(result.stdout).unwrap();
+        assert!(!out.contains(&key) && !String::from_utf8(result.stderr).unwrap().contains(&key));
+        (result.status.success(), out)
+    };
+    let (success, out) = inspect(&format!("{url}\n"));
+    assert!(success && out.contains("checked offline"));
+    // The link's page names the version its relay expects. This is what to compare it with.
+    assert!(out.contains(concat!("This is pair ", env!("CARGO_PKG_VERSION"), "\n")));
+    let mut expired = w.command(CLAUDE, &["remote", "connect", "--confirm"])
+        .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let old = url.replace("9999999999999", "1000000000000");
+    expired.stdin.take().unwrap().write_all(old.as_bytes()).unwrap();
+    let result = expired.wait_with_output().unwrap();
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(!result.status.success() && error.contains("device clock") && !error.contains(&key));
+    for bad in [url.replace(origin, "https://wrong.example"),
+        url.replace("/join/", ".other.example/join/"), url.replace("#", "?"),
+        url.replace("9999999999999", "1000000000000"), format!("{url}\n{url}"),
+        format!("{url}/"), url[..url.len()-1].to_owned()] {
+        assert!(!inspect(&bad).0);
+    }
+    for args in [&["remote", "connect"][..], &["remote", "connect", &url],
+        &["remote", "accept", "l0123456789abcdef", "1234567812345678"]] {
+        let result = w.run(CLAUDE, args);
+        assert!(result.code != 0 && result.err.contains("--confirm") && !result.err.contains(&key));
+    }
+    assert_ne!(w.run(CLAUDE, &["join", &url]).code, 0);
+    // A profile that can only join says what starting needs, and leaves nothing behind.
+    let share = w.run(CLAUDE, &["remote", "share"]);
+    assert!(share.code != 0 && share.err.contains("Starting needs a starter profile from whoever runs the relay"));
+    assert!(!w.state().join("links").exists());
 }

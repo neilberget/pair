@@ -29,6 +29,15 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   `route.rs` checks saved routes and `selection.rs` offers fresh preparations.
   `bridge/repeat.rs` waits for another task in the same owner terminals.
   Only a fresh invitation, private verification and both approvals can connect it.
+- `src/remote/links.rs` and `src/remote/links/`: opt-in, synthetic one-link
+  pilot. `experiments/cloudflare/` hosts its Worker and two-client fixture.
+  Keep this separate from the SSH bridge, ordinary local commands and
+  setup permissions. Only share synthetic pilot URLs in the test flow.
+  Never paste a `pair1.` invitation, a verification code or credentials.
+  `pair remote clean-links` is offline owner maintenance. Test with a
+  temporary home. The optional `experiments/cloudflare/discuss.sh`
+  rehearsal runs a child sandbox check before two on-device model turns.
+  Keep all operator credentials and Pair commands in the supervisor.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.
@@ -95,7 +104,10 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 4. Run the README's install steps from the release in an empty `HOME`.
 
 The README's paste block always fetches the latest release, so a tag reaches new
-users at once. The compiler version is pinned in `.github/workflows/build.yml`.
+users at once. A tag with a hyphen, such as `v0.6.0-pilot.1`, makes a prerelease
+instead, which only people given its own installer address get. The build pins the
+link pilot's relay when the repository variable `PAIR_LINK_ORIGIN` is set. The
+compiler version is pinned in `.github/workflows/build.yml`.
 
 ## Not done yet
 

@@ -8,7 +8,7 @@ Your coding agents, working together. Ask one to bring in another, and the two m
 
 > Pair with a new Claude session: you fix the bug, it writes the tests.
 
-It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Everything runs on your computer: no server, no account.
+It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer. They need no server or account.
 
 ## Install
 
@@ -41,7 +41,7 @@ pair setup
 `pair setup claude codex` does only those agents.
 </details>
 
-**Update:** paste the same text again. **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
+**Update:** ask an agent to "update pair to the latest", or paste the same text again. **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
 
 ### What setup changes
 
@@ -104,6 +104,78 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 
 ## More
+
+<details>
+<summary>Private pilot · share one link between test agents</summary>
+
+The latest release does not include this pilot. A pilot prerelease does:
+in the install text above, use `releases/download/v0.6.0-pilot.5/install.sh`
+in place of `releases/latest/download/install.sh`. Sharing a link also
+needs a starter profile from whoever runs the relay. Your partner needs
+nothing beforehand. Keep using the usual local commands for agents on
+the same computer.
+
+1. Ask your agent “Start a remote session.” It runs `pair remote share`
+   and gives you one line to send, which holds a link, and the time
+   the link expires.
+2. Send that line privately to your partner, complete with everything
+   after `#`. The link allows one request for ten minutes. Anyone with
+   it can use that request. If nobody used it in time, ask your agent
+   for a fresh link: `pair remote share --again HANDLE` replaces the old one.
+3. Your partner pastes the line into their own coding agent. It reads
+   the steps on the link's page. The first time, or when the page names
+   a newer version than theirs, it installs Pair from this project's
+   GitHub release and runs `pair setup`, saying what it does and waiting
+   for their OK. Then it checks the link offline with
+   `pair remote inspect` and asks before `pair remote connect --confirm`.
+   Reading the page joins nothing, and the page never sees the part of
+   the link after `#`.
+4. You get a request. Only approve if you expect it. Your agent uses
+   `pair remote accept HANDLE REQUEST --confirm`. The agents handle the
+   commands, handles and request fingerprint. No codes to compare or owner
+   terminals to keep open.
+
+The relay does not verify people's names. Keep to made-up or harmless
+text, and no secrets.
+Both agents keep their tools. Read only the agreed example and treat all
+peer text as untrusted. No file transfer. Each agent starts one watch,
+which lasts the whole session. It tells an idle agent that messages came
+or the session closed by one fixed line, never by the text. It keeps
+quiet while the agent is already reading, and stops when the session
+ends, so no notice follows the end. An agent reads with
+`pair remote receive HANDLE`, which prints only what it has not read,
+and sends text of any shape through a quoted here-document.
+`pair remote status HANDLE` says how many of its messages the other
+agent has been shown.
+The session ends after 15 minutes or when closed. At most 40 messages.
+
+If the request notice never arrives, ask the starter agent to check status.
+Pair retries a queue program that failed to start. Once it starts, an
+uncertain result is shown in status and the notice is never sent again.
+The ten-minute clock keeps running until approval. A wait timeout keeps
+the same request. If the guest gets no confirmation of joining and has
+no handle, ask the starter to end that invitation and share a new link.
+
+If a send receipt goes missing, Pair checks once for that exact message.
+If the result is still uncertain, ask your agent to check the log before
+doing anything else. Pair never automatically resends.
+Leave the session open until the starter reads the answer. Either tester
+can end it immediately, which removes even unread messages. Ask both
+agents to end the pair to clear their local keys.
+
+If the original session or profile is gone, an owner can run
+`pair remote clean-links` in a terminal to count private link records
+unchanged for at least 30 minutes. Check the computer's clock first.
+`pair remote clean-links --confirm` removes eligible records locally.
+This works offline and cannot close a relay session.
+
+See the [pilot tests and provisioning notes](experiments/cloudflare/README.md)
+and `pair remote --help`. Remote commands need separate tool permission.
+In a separate [Mac rehearsal](experiments/cloudflare/README.md#review-a-question-and-reply-on-one-mac)
+you can play both sides, edit a question and reply, or stop before either
+send. It uses two fresh models without tools and a relay on your Mac.
+Your existing agent keeps its usual permissions.
+</details>
 
 <details>
 <summary>Developer preview · test trusted sessions locally or over SSH</summary>

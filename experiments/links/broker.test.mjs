@@ -55,7 +55,7 @@ test('only the issuer can create a link, and preview is read-only', async t => {
   await call('', credential, undefined, 401)
   await call('invite', token, { id: key() }, 401)
   assert.deepEqual(await call('', token), {
-    phase: 'open', expires: 1100, guest: null, guestProof: null, starterProof: null, messages: [],
+    phase: 'open', expires: 1100, guest: null, guestProof: null, starterProof: null, messages: [], read: {},
   })
 })
 
@@ -67,7 +67,7 @@ test('one guest claims a link and only the starter can accept that exact guest',
   const claimed = attempts.find(a => a.status === 200)
   assert.equal(inspect(), null)
   assert.deepEqual(await call('', token), {
-    phase: 'pending', expires: 1100, guest, guestProof, starterProof: null, messages: [],
+    phase: 'pending', expires: 1100, guest, guestProof, starterProof: null, messages: [], read: {},
   })
   await accept(claimed.token, 403)
   await call('accept', token, { key: guest.key }, 400)
@@ -81,7 +81,7 @@ test('one guest claims a link and only the starter can accept that exact guest',
   await accept(token, 409)
   await join(409)
   assert.deepEqual(await call('', claimed.token), {
-    phase: 'connected', expires: 1250, guest, guestProof, starterProof, messages: [],
+    phase: 'connected', expires: 1250, guest, guestProof, starterProof, messages: [], read: {},
   })
 })
 

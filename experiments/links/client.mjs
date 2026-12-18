@@ -131,8 +131,15 @@ export function freshKey() {
 
 // Bind key confirmation to the exact link, both public keys and the guest
 // label. A label is chosen by the guest and does not verify a human identity.
-export function channel(url, side, secret, guest, id) {
-  check(parseLink(url).id === inviteCode(id), 'Client or starter does not match this invitation')
+export function channel(url, side, secret, guest, id, pinnedOrigin) {
+  // The separate synthetic relay probe supplies its own trusted HTTPS origin.
+  // The client CLI, URL parser and network transport remain loopback-only.
+  const origin = pinnedOrigin === undefined ? parseLink(url).origin : pinnedOrigin
+  if (pinnedOrigin !== undefined) {
+    check(typeof origin === 'string' && /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(origin),
+      'Invalid pilot origin')
+  }
+  check(url === origin + '/join/' + inviteCode(id), 'Client or starter does not match this invitation')
   check(/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(guest.name) && typeof guest.name === 'string')
   const key = guest.key
   raw(key)

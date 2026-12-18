@@ -25,6 +25,39 @@ fn terminal() -> (File, File) {
     unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
 }
 
+#[test]
+fn only_an_owner_terminal_can_clean_old_links_even_without_the_original_profile() {
+    let w = World::new();
+    let dir = w.state().join("links");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("l0123456789abcdef.json");
+    let file = File::create(&path).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(1900)).unwrap();
+    drop(file);
+    let config = w.home.join(".config/pair");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("links.json"), "damaged").unwrap();
+    let invoke = |who, args: &[&str]| {
+        let (_master, slave) = terminal();
+        w.command(who, args).stdin(slave).output().unwrap()
+    };
+    let confirm = ["remote", "clean-links", "--confirm"];
+    assert!(!invoke(CLAUDE, &confirm).status.success());
+    assert_ne!(w.run(PLAIN, &confirm).code, 0);
+    assert!(!invoke(PLAIN, &["remote", "clean-links", "--all"]).status.success());
+    let preview = invoke(PLAIN, &["remote", "clean-links"]);
+    assert!(preview.status.success());
+    assert!(String::from_utf8(preview.stdout).unwrap().starts_with("1 local link"));
+    assert!(path.exists());
+    let cleaned = invoke(PLAIN, &confirm);
+    assert!(cleaned.status.success());
+    assert!(String::from_utf8(cleaned.stdout).unwrap().contains("Removed 1"));
+    assert!(!path.exists());
+    assert!(config.join("links.json").exists());
+}
+
 struct Owner {
     child: Child,
     _master: File,
