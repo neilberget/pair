@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, realpathSync, rmSync, writeFileSync,
+  readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,7 +15,7 @@ import { mintCreator } from './grants.mjs'
 const hosted = origin => typeof origin === 'string' &&
   /^https:\/\/pair-pilot\.[a-z0-9-]+\.workers\.dev$/.test(origin)
 
-function operator(file) {
+export function operator(file) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)
@@ -32,7 +32,7 @@ function operator(file) {
   }
 }
 
-function home(root, name, profile) {
+export function home(root, name, profile) {
   const dir = join(root, name)
   mkdirSync(dir, { mode: 0o700 })
   if (profile) {
@@ -45,7 +45,7 @@ function home(root, name, profile) {
 
 // Keep the event loop free for the local harness. Never propagate child
 // diagnostics, command lines, URLs, profiles or message text on failure.
-function invoke(binary, client, args, input, refusal) {
+export function invoke(binary, client, args, input, refusal) {
   return new Promise((resolve, reject) => {
     const child = execFile(binary, ['remote', ...args], {
       cwd: client.HOME, env: client, encoding: 'utf8', timeout: 45000, killSignal: 'SIGKILL',
@@ -86,6 +86,8 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
       writeFileSync(queued, '', { mode: 0o600 })
     }
     const handle = text => text.match(/\bl[0-9a-f]{16}\b/)?.[0]
+    const fixedNotice = id => 'Pair link · join request · check pair remote status ' + id
+    const delivery = (thread, id) => `queue\n--thread=${thread}\n--message=${fixedNotice(id)}\n`
     const question = 'How many seconds are in four minutes?'
     const answer = '240'
     for (const closer of [starter, guest]) {
@@ -124,22 +126,20 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
           check(missed.includes('pending') && missed.includes('0 of 40 messages'))
           check(/\d+s left to approve/.test(missed))
         }
-        const fixed = 'Pair link · join request · check pair remote status ' + a
-        const delivery = 'queue\n--thread=synthetic-starter\n--message=' + fixed + '\n'
         if (push) {
           step = 'receiving one fixed notice in the simulated queue'
           check(shared.includes('Watching for one request'))
           const deadline = Date.now() + 10000
           while (!readFileSync(queued, 'utf8') && Date.now() < deadline) await delay(100)
-          check(readFileSync(queued, 'utf8') === delivery)
+          check(readFileSync(queued, 'utf8') === delivery(starter.CODEX_THREAD_ID, a))
         } else {
           if (recovery) faults.failNextRead(429)
           const watch = await run('receiving the fixed join notice', starter, ['watch', a])
-          check(watch.trim() === fixed)
+          check(watch.trim() === fixedNotice(a))
         }
         const duplicate = await run('suppressing duplicate notices', starter, ['watch', a])
         check(!duplicate.trim())
-        if (push) check(readFileSync(queued, 'utf8') === delivery)
+        if (push) check(readFileSync(queued, 'utf8') === delivery(starter.CODEX_THREAD_ID, a))
         const notice = await run('waiting for the request', starter, ['wait', a])
         const request = /\bRequest ([0-9a-f]{16})\b/i.exec(notice)?.[1]
         check(request && /\bpending\b/i.test(notice))
@@ -190,6 +190,65 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
       }
     }
     if (port) {
+      // Each detached watcher gets a private PATH and queue file. Replacing
+      // a broken executable must never affect an earlier or later room.
+      for (const retry of [true, false]) {
+        const name = retry ? 'missing-interpreter' : 'unconfirmed'
+        const { HOME } = home(root, name, { origin, creator })
+        const owner = { HOME, PATH: HOME, CODEX_THREAD_ID: 'synthetic-' + name }
+        const queue = join(HOME, 'notice')
+        const program = join(HOME, 'codex')
+        const stub = '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/notice"\n'
+        writeFileSync(queue, '', { mode: 0o600 })
+        if (retry) writeFileSync(program, `#!${HOME}/missing\n`, { mode: 0o700 })
+        let a, b
+        const untilNotice = async expected => {
+          const deadline = Date.now() + 12000
+          do {
+            const status = await run('waiting for ' + expected, owner, ['status', a])
+            if (status.includes(expected)) return status
+            await delay(300)
+          } while (Date.now() < deadline)
+          throw new Error()
+        }
+        try {
+          const shared = await run('sharing with a broken queue', owner, ['share'])
+          a = handle(shared)
+          const url = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+          check(a && url && shared.includes(retry ? 'Watching for one request' : 'No background notice available'))
+          b = handle(await run('requesting access with a broken queue', guest, ['connect', '--confirm'], url + '\n'))
+          check(b)
+          if (retry) {
+            // Observe a real failed spawn before restoring the stub. Do
+            // not depend on how quickly the background watcher starts.
+            await untilNotice('Notice retrying')
+            check(!readFileSync(queue, 'utf8'))
+            writeFileSync(program + '.new', stub, { mode: 0o700 })
+            renameSync(program + '.new', program)
+          } else {
+            // Start this watcher in the foreground so status can't merely
+            // reflect its temporary pre-delivery claim of Unconfirmed.
+            writeFileSync(program, stub + 'exit 1\n', { mode: 0o700 })
+            await run('reporting an uncertain delivery', owner, ['watch', a], null, 'Notice delivery unconfirmed')
+          }
+          const expected = retry ? 'Notice queued' : 'Notice delivery unconfirmed'
+          const status = await untilNotice(expected)
+          const request = /\bRequest [0-9a-f]{16}\b/.exec(status)?.[0]
+          const sent = delivery(owner.CODEX_THREAD_ID, a)
+          check(request && readFileSync(queue, 'utf8') === sent)
+          const duplicate = await run('suppressing a repeated queue attempt', owner, ['watch', a])
+          check(!duplicate.trim())
+          const current = await run('checking the request after a second watch', owner, ['status', a])
+          check(current.includes(expected) && current.includes(request) && current.includes('0 of 40 messages'))
+          await run('withdrawing after a queue failure', owner, ['end', a])
+          await run('removing the guest record', guest, ['end', b])
+          a = b = undefined
+          check(readFileSync(queue, 'utf8') === sent)
+        } finally {
+          if (a) await invoke(binary, owner, ['end', a]).catch(() => {})
+          if (b) await invoke(binary, guest, ['end', b]).catch(() => {})
+        }
+      }
       // The guest never received its token. Its pending request exists,
       // but only the starter can withdraw it. Never repeat the join.
       const owner = home(root, 'withdrawn', { origin, creator })

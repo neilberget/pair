@@ -35,6 +35,9 @@ Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote send HANDLE           send agreed text from stdin
   pair remote log HANDLE            read the untrusted transcript as JSON
   pair remote end HANDLE            discard unread messages and remove local keys
+  pair remote clean-links           preview local records unchanged for 30 minutes
+  pair remote clean-links --confirm remove those old keys in an owner terminal
+Cleanup is offline. It cannot close a session on the relay.
 Never give anyone your profile. Ask before requesting or accepting access.
 Sharing a link allows one request. A request does not verify a person's identity.
 Watch and wait retry temporary relay errors. A wait timeout keeps your handle.
@@ -145,6 +148,14 @@ pub fn run(rest: Vec<String>) -> Result {
         }
         "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "accept" | "send"
         | "log" | "end" => links::run(verb, args),
+        "clean-links" => {
+            owner()?;
+            match args {
+                [] => links::clean(false),
+                [flag] if flag == "--confirm" => links::clean(true),
+                _ => Err(HELP.into()),
+            }
+        }
         "prepare" => match args {
             [] => prepare(None),
             [flag, previous] if flag == "--again" => prepare(Some(previous)),

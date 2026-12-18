@@ -4,6 +4,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     ffi::{CStr, CString},
     fs::{File, OpenOptions},
     io::{self, ErrorKind, Read, Seek, Write},
@@ -12,6 +13,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -19,7 +21,11 @@ const DIRECTORY: &str = "use real directories you own under HOME, writable only 
 const PROFILE: &str = "invalid ~/.config/pair/links.json. Use a private file you own, mode 0600";
 const STATE: &str = "missing or invalid private link record. Check the local handle";
 const SAVE: &str = "could not save the private link record";
+const REMOVE: &str = "could not remove the private link record";
 const LIMIT: usize = 64 * 1024;
+const LINKS: [&CStr; 4] = [c".local", c"state", c"pair", c"links"];
+// A room lives at most 25 minutes. Nothing uses a record left alone this long.
+const ABANDONED: Duration = Duration::from_secs(30 * 60);
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
@@ -55,18 +61,27 @@ fn ours(meta: &std::fs::Metadata) -> bool {
 }
 
 fn directory(home: &Path, parts: &[&CStr], create: bool) -> Result<Option<File>> {
+    // Name the directory to fix relative to HOME. The absolute path would put
+    // the account name into text an agent reads.
+    let bad = |depth: usize| {
+        let at: String = parts[..depth]
+            .iter()
+            .flat_map(|part| ["/", part.to_str().unwrap_or("?")])
+            .collect();
+        format!("{DIRECTORY}. Check ~{at}")
+    };
     if !home.is_absolute() || home.components().any(|part| part == Component::ParentDir) {
-        return Err(DIRECTORY.into());
+        return Err(bad(0));
     }
     let mut dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(home.canonicalize().map_err(|_| DIRECTORY)?)
-        .map_err(|_| DIRECTORY)?;
+        .open(home.canonicalize().map_err(|_| bad(0))?)
+        .map_err(|_| bad(0))?;
     for index in 0..=parts.len() {
-        let meta = dir.metadata().map_err(|_| DIRECTORY)?;
+        let meta = dir.metadata().map_err(|_| bad(index))?;
         if !ours(&meta) || meta.mode() & 0o022 != 0 {
-            return Err(DIRECTORY.into());
+            return Err(bad(index));
         }
         let Some(name) = parts.get(index) else { break };
         let open = || open_at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY);
@@ -80,14 +95,46 @@ fn directory(home: &Path, parts: &[&CStr], create: bool) -> Result<Option<File>>
                 if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0
                     && io::Error::last_os_error().kind() != ErrorKind::AlreadyExists
                 {
-                    return Err(DIRECTORY.into());
+                    return Err(bad(index + 1));
                 }
-                open().map_err(|_| DIRECTORY)?
+                open().map_err(|_| bad(index + 1))?
             }
-            Err(_) => return Err(DIRECTORY.into()),
+            Err(_) => return Err(bad(index + 1)),
         };
     }
     Ok(Some(dir))
+}
+
+fn links(home: &Path, create: bool) -> Result<Option<File>> {
+    let Some(dir) = directory(home, &LINKS, create)? else {
+        return Ok(None);
+    };
+    if dir.metadata().map_err(|_| DIRECTORY)?.mode() & 0o777 != 0o700 {
+        return Err("use mode 0700 for ~/.local/state/pair/links".into());
+    }
+    Ok(Some(dir))
+}
+
+fn valid(handle: &str) -> bool {
+    let hex = |s: &str| s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    handle.len() == 17 && handle.strip_prefix('l').is_some_and(hex)
+}
+
+fn names(handle: &str) -> Result<(CString, CString)> {
+    let name = CString::new(format!("{handle}.json")).map_err(|_| STATE)?;
+    let tmp = CString::new(format!(".{handle}.json.tmp")).map_err(|_| STATE)?;
+    Ok((name, tmp))
+}
+
+// The name still leads to this open file, and to nothing shared or foreign.
+fn same(dir: &File, name: &CStr, file: &File) -> Result {
+    let path = open_at(dir, name, libc::O_RDONLY).map_err(|_| STATE)?;
+    let held = file.metadata().map_err(|_| STATE)?;
+    let now = path.metadata().map_err(|_| STATE)?;
+    if !private(&path) || (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(STATE.into());
+    }
+    Ok(())
 }
 
 fn private(file: &File) -> bool {
@@ -157,20 +204,11 @@ impl Record {
     }
 
     fn at(home: &Path, handle: &str, create: bool) -> Result<Self> {
-        if handle.len() != 17
-            || !handle
-                .strip_prefix('l')
-                .is_some_and(|s| s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
-        {
+        if !valid(handle) {
             return Err("invalid local link handle".into());
         }
-        let dir =
-            directory(home, &[c".local", c"state", c"pair", c"links"], create)?.ok_or(STATE)?;
-        if dir.metadata().map_err(|_| DIRECTORY)?.mode() & 0o777 != 0o700 {
-            return Err("use mode 0700 for ~/.local/state/pair/links".into());
-        }
-        let name = CString::new(format!("{handle}.json")).map_err(|_| STATE)?;
-        let tmp = CString::new(format!(".{handle}.json.tmp")).map_err(|_| STATE)?;
+        let dir = links(home, create)?.ok_or(STATE)?;
+        let (name, tmp) = names(handle)?;
         loop {
             let file =
                 open_at(&dir, &name, if create { NEW } else { libc::O_RDWR }).map_err(|_| {
@@ -208,13 +246,7 @@ impl Record {
     }
 
     fn check_file(&self, name: &CStr, file: &File) -> Result {
-        let path = open_at(&self.dir, name, libc::O_RDONLY).map_err(|_| STATE)?;
-        let held = file.metadata().map_err(|_| STATE)?;
-        let now = path.metadata().map_err(|_| STATE)?;
-        if !private(&path) || (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-            return Err(STATE.into());
-        }
-        Ok(())
+        same(&self.dir, name, file)
     }
 
     // A killed writer may leave a second copy of the keys. Only the locked
@@ -275,8 +307,99 @@ impl Record {
         self.current()?;
         unlink(&self.dir, &self.name)
             .and_then(|_| self.dir.sync_all())
-            .map_err(|_| "could not remove the private link record".into())
+            .map_err(|_| REMOVE.into())
     }
+}
+
+/// Counts the link records nobody has touched for 30 minutes, and removes them
+/// when asked. A record and its scratch copy count as one. Anything that is not
+/// exactly ours, or that may still be in use, is left alone and not counted.
+pub(super) fn stale(remove: bool) -> Result<usize> {
+    stale_at(&home()?, remove)
+}
+
+fn stale_at(home: &Path, remove: bool) -> Result<usize> {
+    let Some(dir) = links(home, false)? else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for handle in handles(&dir)? {
+        count += usize::from(abandoned(&dir, &handle, remove)?);
+    }
+    if remove && count > 0 {
+        dir.sync_all().map_err(|_| REMOVE)?;
+    }
+    Ok(count)
+}
+
+// Only the two exact names a handle owns. A read error ends the list early,
+// which can only leave more behind.
+fn handles(dir: &File) -> Result<BTreeSet<String>> {
+    let list = open_at(dir, c".", libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| STATE)?;
+    // SAFETY: list is a live directory descriptor.
+    let stream = unsafe { libc::fdopendir(list.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(STATE.into());
+    }
+    std::mem::forget(list); // closedir below closes it
+    let mut found = BTreeSet::new();
+    loop {
+        // SAFETY: stream is live, and the entry is copied before the next call.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: readdir returned a valid entry with a NUL-terminated name.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let handle = name.to_str().ok().and_then(|name| {
+            let scratch = || name.strip_prefix('.')?.strip_suffix(".json.tmp");
+            name.strip_suffix(".json").or_else(scratch)
+        });
+        if let Some(handle) = handle.filter(|handle| valid(handle)) {
+            found.insert(handle.to_owned());
+        }
+    }
+    // SAFETY: stream came from fdopendir and is not used again.
+    unsafe { libc::closedir(stream) };
+    Ok(found)
+}
+
+fn old(file: &File) -> bool {
+    let age = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
+    private(file) && file.metadata().ok().and_then(age) >= Some(ABANDONED)
+}
+
+fn abandoned(dir: &File, handle: &str, remove: bool) -> Result<bool> {
+    let (name, tmp) = names(handle)?;
+    let mut held = Vec::new();
+    // The record first: a writer keeps its lock for as long as a scratch copy
+    // is in use, so under that lock an old scratch copy is a dead writer's.
+    for name in [&name, &tmp] {
+        match open_at(dir, name, libc::O_RDWR) {
+            Ok(file) => {
+                // Age is read again under the lock, in case a writer finished
+                // in between. One doubtful file keeps the whole handle.
+                if !old(&file)
+                    || file.try_lock().is_err()
+                    || !old(&file)
+                    || same(dir, name, &file).is_err()
+                {
+                    return Ok(false);
+                }
+                held.push((name, file));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Ok(false),
+        }
+    }
+    if remove {
+        // Scratch copy first. After a crash the record is still there to be
+        // found, by the next cleanup or by its own handle.
+        for (name, _) in held.iter().rev() {
+            unlink(dir, name).map_err(|_| REMOVE)?;
+        }
+    }
+    Ok(!held.is_empty())
 }
 
 #[cfg(test)]
@@ -290,7 +413,7 @@ mod tests {
             mpsc,
         },
         thread,
-        time::Duration,
+        time::SystemTime,
     };
 
     const HANDLE: &str = "l0123456789abcdef";
@@ -325,6 +448,12 @@ mod tests {
 
     fn mode(path: &Path, permissions: u32) {
         fs::set_permissions(path, Permissions::from_mode(permissions)).unwrap();
+    }
+
+    fn age(path: &Path, minutes: u64) {
+        let at = SystemTime::now() - Duration::from_secs(minutes * 60);
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
     }
 
     #[test]
@@ -499,5 +628,108 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn stale_removes_only_old_unused_records_with_exact_private_names() {
+        let home = Home::new();
+        assert_eq!(stale_at(&home.0, true).unwrap(), 0);
+        assert!(!home.0.join(".local").exists());
+        let handle = |n: u8| format!("l{n:016x}");
+        let reserve = |n: u8| Record::at(&home.0, &handle(n), true).unwrap();
+        let dir = home.path().parent().unwrap().to_path_buf();
+        let record = |n: u8| dir.join(format!("{}.json", handle(n)));
+        let scratch = |n: u8| dir.join(format!(".{}.json.tmp", handle(n)));
+        let write = |path: &Path, minutes: u64| {
+            fs::write(path, b"synthetic").unwrap();
+            mode(path, 0o600);
+            age(path, minutes);
+        };
+        let old = |n: u8| {
+            drop(reserve(n));
+            age(&record(n), 31);
+        };
+        let list = || {
+            let names = dir.read_dir().unwrap().map(|entry| entry.unwrap().path());
+            names.collect::<BTreeSet<_>>()
+        };
+
+        // Abandoned: a record with a killed writer's copy, a reservation that
+        // was never filled, and a copy whose record is gone.
+        reserve(1).save(&"keys").unwrap();
+        age(&record(1), 31);
+        write(&scratch(1), 31);
+        old(2);
+        write(&scratch(3), 31);
+        let abandoned = BTreeSet::from([record(1), scratch(1), record(2), scratch(3)]);
+
+        // Fresh, or old with any recent activity.
+        drop(reserve(4));
+        age(&record(4), 29);
+        old(5);
+        write(&scratch(5), 1);
+        write(&scratch(6), 29);
+        reserve(13).save(&"live").unwrap();
+        write(&scratch(13), 31);
+        // In use.
+        let busy = reserve(7);
+        age(&record(7), 31);
+        // Not exactly a private record of ours.
+        let other = home.0.join("other");
+        write(&other, 31);
+        old(8);
+        fs::hard_link(record(8), home.0.join("second")).unwrap();
+        write(&record(9), 31);
+        mode(&record(9), 0o644);
+        symlink(&other, record(10)).unwrap();
+        old(11);
+        symlink(&other, scratch(11)).unwrap();
+        fs::create_dir(record(12)).unwrap();
+        // Not a record name at all.
+        for name in [
+            "notes.json",
+            "l0123.json",
+            "l00000000000000AB.json",
+            "l000000000000000d.json.bak",
+            "l000000000000000e.json.tmp",
+            ".l000000000000000f.json",
+        ] {
+            write(&dir.join(name), 31);
+        }
+
+        let before = list();
+        assert_eq!(stale_at(&home.0, false).unwrap(), 3);
+        assert_eq!(list(), before);
+        assert_eq!(stale_at(&home.0, true).unwrap(), 3);
+        assert_eq!(list(), &before - &abandoned);
+        assert_eq!(stale_at(&home.0, true).unwrap(), 0);
+        assert_eq!(fs::read(&other).unwrap(), b"synthetic");
+
+        drop(busy);
+        assert_eq!(stale_at(&home.0, true).unwrap(), 1);
+        assert!(!record(7).exists());
+        assert_eq!(list().len(), before.len() - 5);
+    }
+
+    #[test]
+    fn directory_errors_name_the_component_without_the_absolute_home() {
+        let home = Home::new();
+        drop(home.record(true).unwrap());
+        let state = home.0.join(".local/state");
+        let check = |at: &str| {
+            let expected = format!("{DIRECTORY}. Check {at}");
+            assert_eq!(home.record(false).err().unwrap(), expected);
+            assert_eq!(stale_at(&home.0, true).unwrap_err(), expected);
+        };
+        mode(&state, 0o775);
+        check("~/.local/state");
+        mode(&state, 0o700);
+        fs::rename(state.join("pair"), state.join("moved")).unwrap();
+        symlink("moved", state.join("pair")).unwrap();
+        check("~/.local/state/pair");
+        mode(&home.0, 0o777);
+        check("~");
+        mode(&home.0, 0o700);
+        assert!(home.path().exists() || state.join("moved/links").exists());
     }
 }

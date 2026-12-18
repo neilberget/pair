@@ -34,6 +34,10 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
   Keep this separate from the SSH bridge, ordinary local commands and
   setup permissions. Only share synthetic pilot URLs in the test flow.
   Never paste a `pair1.` invitation, a verification code or credentials.
+  `pair remote clean-links` is offline owner maintenance. Test with a
+  temporary home. The optional `experiments/cloudflare/discuss.sh`
+  rehearsal runs a child sandbox check before two on-device model turns.
+  Keep all operator credentials and Pair commands in the supervisor.
 - `wire/`: bounded routing packets and TLS client. `relay/`: separate
   loopback-only server. Keep Noise and owner consent in `src/remote/bridge/`.
   The relay must never need an invitation or an application decryption key.

@@ -26,6 +26,11 @@ the wrong session and the wrong approval. The local proxy interrupts
 watch and wait, drops two receipts after storage, fails one recovery
 read and loses a join response. The test checks that no message or
 join request is automatically resubmitted.
+Two temporary queue programs exercise the difference between a launch
+failure and an uncertain delivery. Pair retries failed launches with
+one, two and four second delays. A child that started and then failed
+could already have queued the notice. Check the pending request in
+status instead of requeuing.
 
 No Cloudflare login is needed. Only a debug build with the explicit feature
 accepts an HTTP profile for numeric IPv4 loopback. Release builds require
@@ -34,6 +39,44 @@ is separate from the deployed entry point, `worker.mjs`.
 
 The shared registry and older Node client have their own suite. Run
 `node --test --test-concurrency=3 experiments/links/*.test.mjs`.
+
+## Rehearse two isolated model turns
+
+This separate macOS experiment tests what a guest can do with a single
+approved brief. It runs two fresh on-device models of the same kind. The
+starter asks a timer question and the guest answers it. The supervisor
+simulates both owners' decisions, drives the native Pair clients and
+compares the transcripts before ending both sessions.
+
+Use an Apple silicon Mac with the local Foundation Models service available,
+the macOS 26 SDK or newer, Swift, Clang and `/usr/bin/sandbox-exec`. After
+building the local test client above, run from the repository root
+
+```sh
+experiments/cloudflare/discuss.sh target/debug/pair --minutes 4
+```
+
+The fixture accepts whole minutes from 2 to 10. It defaults to seven.
+For an authorized synthetic trial on a deployed pilot, use the matching
+origin-pinned release build and add `--operator-file /path/to/operator.json`.
+The operator file stays with the supervisor. Each model gets only its role
+and the approved brief or question over standard input. The guest has no
+pairing links, profiles, conversation history or tools in its prompt.
+
+The script first checks the child policy with a disposable marker. Reading
+the marker, creating a file, launching a utility, binding a TCP port and
+connecting over TCP must each fail with a permission error. The model
+process uses the same policy with its own executable and fresh work
+directory. The policy allows limited system metadata, preferences and
+model IPC. The harness rejects an extra file request before inference.
+Only the expected question and mathematically correct answer can be sent.
+It never falls back to a model with tools or a less restrictive policy.
+
+The policy depends on macOS services and can stop working after an OS
+change. The test covers the model child on this machine. The supervisor,
+native clients and system model service remain trusted. Ordinary agent
+sessions keep their usual privileges. This experiment gives no assurance
+about arbitrary text, other operating systems or another person's identity.
 
 ## How the native flow works
 
@@ -109,6 +152,16 @@ private home. Creation credentials have a subject and a maximum lifetime
 of 30 days. A subject is an operator label, not verified user identity.
 The guest receives no shared credential. Native client keys are stored in
 private session-bound files under `~/.local/state/pair/links/`.
+
+Use `pair remote end HANDLE` for ordinary closure. Losing the original
+profile, the session or access to the relay can leave old keys behind.
+An owner can preview them with `pair remote clean-links` from a terminal.
+Verify the system clock before running `pair remote clean-links --confirm`.
+Each run checks eligibility again. A private record and its scratch copy
+count together. Locked, recent, shared or unexpected files are skipped.
+The 30-minute threshold uses file modification times and exceeds the
+maximum ten-minute invitation plus fifteen-minute session. Cleanup
+never contacts the service. An access refusal gives no proof of closure.
 
 ## Operator checks against a deployed pilot
 

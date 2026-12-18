@@ -6,7 +6,7 @@ mod local;
 mod notice;
 
 use crate::Result;
-use api::{Api, CLOSED, RelayError};
+use api::{Api, RelayError};
 use crypto::{Channel, key};
 use local::Record;
 use ring::digest::{SHA256, digest};
@@ -23,6 +23,8 @@ const STARTER: &str = "starter";
 const ALIAS: &str = "Guest";
 const INVALID: &str = "invalid or changed Pair link. Stop and request a fresh invitation";
 const CONSENT: &str = "ask your own user first. Access requires an explicit --confirm";
+const EXPIRED: &str = "link appears expired. Check your device clock and ask for a fresh link";
+const CLOCK: &str = "link time differs from the relay. Check your device clock before trying again";
 const USAGE: &str = "invalid link command. See pair remote --help";
 const LIMIT: usize = 40;
 
@@ -32,6 +34,23 @@ fn check(ok: bool) -> Result {
 
 fn now() -> u64 {
     (crate::store::now() * 1000.) as u64
+}
+
+// Owner-only maintenance. Do not require a working profile, a live
+// agent session or a connection to the relay to remove abandoned keys.
+pub(super) fn clean(remove: bool) -> Result {
+    let count = local::stale(remove)?;
+    if remove {
+        out!("Removed {count} old local link records. No relay contact.");
+    } else {
+        out!("{count} local link records unchanged for at least 30 minutes. Nothing removed.");
+        if count > 0 {
+            out!(
+                "Check your clock, then use pair remote clean-links --confirm to remove old keys."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn fingerprint(value: &str) -> String {
@@ -88,7 +107,7 @@ fn creator(token: &str) -> Result {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
     )?;
     if deadline(signed)? <= now() {
-        return Err("your share permission expired. Request a fresh starter profile".into());
+        return Err("your share permission appears expired. Check your clock or request a fresh starter profile".into());
     }
     Ok(())
 }
@@ -113,6 +132,8 @@ struct Session {
     // must not authorize a send at an already-used message index.
     seen: Vec<String>,
     notified: bool,
+    #[serde(default)]
+    notice: Option<notice::Outcome>,
 }
 
 #[derive(Deserialize)]
@@ -125,18 +146,17 @@ struct Issued {
 
 impl Issued {
     fn url(&self, origin: &str, public: &str, link: Option<&str>) -> Result<String> {
-        check(self.expires > now())?;
+        let time = now();
+        if self.expires <= time || (link.is_none() && self.expires - time > 660_000) {
+            return Err(CLOCK.into());
+        }
         if let Some(url) = link {
             let (_, grant) = invitation(origin, url)?;
             check(self.phase == "pending" && self.expires == deadline(grant)?)?;
             Ok(url.to_owned())
         } else {
             let grant = self.grant.as_deref().ok_or(INVALID)?;
-            check(
-                self.phase == "open"
-                    && self.expires == deadline(grant)?
-                    && self.expires <= now() + 660_000,
-            )?;
+            check(self.phase == "open" && self.expires == deadline(grant)?)?;
             Ok(format!("{origin}/join/{public}#{grant}"))
         }
     }
@@ -172,7 +192,9 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
     let api = Api::new(profile.origin);
     let (side, path, token, body, approved) = if let Some(url) = link.as_deref() {
         let (id, grant) = invitation(&api.origin, url)?;
-        check(deadline(grant)? > now())?;
+        if deadline(grant)? <= now() {
+            return Err(EXPIRED.into());
+        }
         let channel = Channel::new(url, GUEST, &secret, id, &public, ALIAS)?;
         let guest = Guest {
             key: public.clone(),
@@ -228,6 +250,7 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             approved,
             seen: vec![],
             notified: false,
+            notice: None,
         };
         file.save(&s).inspect_err(|_| withdraw(&s.token))?;
         Ok(s)
@@ -263,7 +286,10 @@ struct Verified {
 
 impl Session {
     fn verify(&mut self, id: &str, state: &Status) -> Result<Verified> {
-        check(state.expires > now() && state.messages.len() <= LIMIT)?;
+        if state.expires <= now() {
+            return Err(CLOCK.into());
+        }
+        check(state.messages.len() <= LIMIT)?;
         let mut verified = Verified {
             request: None,
             pipe: None,
@@ -342,6 +368,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
     let watching = matches!(action, Action::Watch);
     let until = Instant::now() + Duration::from_secs(if watching { 600 } else { 30 });
     let mut backoff = Duration::from_secs(1);
+    let mut retries = [1, 2, 4].into_iter();
     loop {
         let file = Record::open(handle)?;
         let mut s: Session = file.read()?;
@@ -365,6 +392,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
             match closed {
                 Ok(reply) => check(reply["phase"] == "ended")?,
                 Err(RelayError::Closed) => (),
+                Err(RelayError::Refused) => return Err(
+                    "access refused. Closure unconfirmed. Keep the keys for now. The owner can later run pair remote clean-links".into()
+                ),
                 Err(e) => return Err(e.into()),
             }
             file.remove()?;
@@ -398,9 +428,45 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 // Claim before delivery. A slow or uncertain local queue
                 // must never lead a second watcher to retry this request.
                 s.notified = true;
+                s.notice = Some(notice::Outcome::Unconfirmed);
                 file.save(&s)?;
                 drop(file);
-                return notice::deliver(handle);
+                let outcome = notice::deliver(handle);
+                // Never overwrite an approval or message received during
+                // the handoff. Reopen and update only this same session.
+                let file = Record::open(handle)?;
+                let mut current: Session = file.read()?;
+                check(current.owner == owner && current.token == s.token)?;
+                match outcome {
+                    Ok(result) => {
+                        current.notice = Some(result);
+                        file.save(&current)?;
+                        if matches!(result, notice::Outcome::Unconfirmed) {
+                            return Err(result.description().into());
+                        }
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        // No child was started, so another attempt is safe.
+                        current.notified = false;
+                        let retry = retries
+                            .next()
+                            .map(Duration::from_secs)
+                            .filter(|delay| Instant::now() + *delay < until);
+                        if let Some(delay) = retry {
+                            current.notice = Some(notice::Outcome::Retrying);
+                            file.save(&current)?;
+                            drop(file);
+                            sleep(delay);
+                            continue;
+                        }
+                        current.notice = Some(notice::Outcome::Failed);
+                        file.save(&current)?;
+                        return Err(format!(
+                            "notice not started. Check pair remote status {handle}"
+                        ));
+                    }
+                }
             }
             if Instant::now() >= until {
                 return Ok(());
@@ -434,6 +500,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                     );
                 }
                 if let Some(request) = verified.request {
+                    if let Some(outcome) = s.notice {
+                        out!("{}", outcome.description());
+                    }
                     out!("Request {request} · Guest · identity unverified");
                     out!(
                         "If your user approves this request, run pair remote accept {handle} {request} --confirm"
@@ -510,7 +579,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             let (_, grant) = invitation(&profile.origin, url)?;
             let left = deadline(grant)?.saturating_sub(now()) / 1000;
             if left == 0 {
-                return Err(CLOSED.into());
+                return Err(EXPIRED.into());
             }
             if verb == "inspect" {
                 out!(
@@ -555,6 +624,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fresh_link_with_an_impossible_lifetime_points_to_the_clock() {
+        for expires in [now() - 1000, now() + 720_000] {
+            let issued = Issued {
+                phase: "open".into(),
+                token: String::new(),
+                expires,
+                grant: Some(format!("{expires}.{}", "A".repeat(43))),
+            };
+            assert_eq!(
+                issued
+                    .url("https://pair.example", "public", None)
+                    .unwrap_err(),
+                CLOCK
+            );
+        }
+    }
+
+    #[test]
     fn connected_requires_prior_local_approval_and_an_unchanged_log() {
         let (secret, id) = crypto::generate().unwrap();
         let (other, key) = crypto::generate().unwrap();
@@ -577,6 +664,7 @@ mod tests {
             approved: None,
             seen: vec![],
             notified: false,
+            notice: None,
         };
         let mut state = Status {
             phase: "pending".into(),

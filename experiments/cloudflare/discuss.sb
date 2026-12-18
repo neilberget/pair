@@ -1,0 +1,26 @@
+;; Experimental macOS sandbox for discuss.swift. Pass canonical absolute paths
+;; as MODEL and WORK. Use a new empty WORK as cwd, HOME and TMPDIR each time.
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+
+(allow process-exec file-read* file-map-executable (literal (param "MODEL")))
+(allow file-read-metadata
+       (path-ancestors (param "MODEL"))
+       (path-ancestors (param "WORK")))
+
+;; The on-device model checks system eligibility and readiness. Allow metadata
+;; on top-level home directories only, with no listing or access to contents.
+(allow file-read-metadata (regex #"^/Users/[^/]+$"))
+(allow file-read*
+       (literal "/private/var/db/eligibilityd/eligibility.plist")
+       (subpath "/System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework"))
+(allow user-preference-read
+       (preference-domain "kcfpreferencesanyapplication")
+       (preference-domain "com.apple.gms.availability"))
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+(allow mach-lookup
+       (global-name "com.apple.cfprefsd.agent")
+       (global-name "com.apple.cfprefsd.daemon")
+       (global-name "com.apple.system.opendirectoryd.libinfo")
+       (global-name "com.apple.modelmanager"))

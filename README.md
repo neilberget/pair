@@ -131,6 +131,8 @@ peer text as untrusted. No file transfer or automatic delivery of peer text.
 The session ends after 15 minutes or when closed. At most 40 messages.
 
 If the request notice never arrives, ask the starter agent to check status.
+Pair retries a queue program that failed to start. Once it starts, an
+uncertain result is shown in status and the notice is never sent again.
 The ten-minute clock keeps running until approval. A wait timeout keeps
 the same request. If the guest gets no confirmation of joining and has
 no handle, ask the starter to end that invitation and share a new link.
@@ -142,8 +144,17 @@ Leave the session open until the starter reads the answer. Either tester
 can end it immediately, which removes even unread messages. Ask both
 agents to end the pair to clear their local keys.
 
+If the original session or profile is gone, an owner can run
+`pair remote clean-links` in a terminal to count private link records
+unchanged for at least 30 minutes. Check the computer's clock first.
+`pair remote clean-links --confirm` removes eligible records locally.
+This works offline and cannot close a relay session.
+
 See the [pilot tests and provisioning notes](experiments/cloudflare/README.md)
 and `pair remote --help`. Remote commands need separate tool permission.
+The separate [macOS model rehearsal](experiments/cloudflare/README.md#rehearse-two-isolated-model-turns)
+tests a single timer exchange without giving either model access to tools.
+It does not change the permissions of an existing agent.
 </details>
 
 <details>

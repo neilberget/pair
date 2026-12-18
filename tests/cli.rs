@@ -1060,6 +1060,7 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     assert!(help.contains("wait timeout keeps your handle"));
     assert!(help.contains("ask the starter to close that link"));
     assert!(help.contains("check pair remote log HANDLE. Do not resend."));
+    assert!(help.contains("clean-links --confirm"));
 }
 
 #[test]
@@ -1084,6 +1085,13 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     };
     let (success, out) = inspect(&format!("{url}\n"));
     assert!(success && out.contains("checked offline"));
+    let mut expired = w.command(CLAUDE, &["remote", "connect", "--confirm"])
+        .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let old = url.replace("9999999999999", "1000000000000");
+    expired.stdin.take().unwrap().write_all(old.as_bytes()).unwrap();
+    let result = expired.wait_with_output().unwrap();
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(!result.status.success() && error.contains("device clock") && !error.contains(&key));
     for bad in [url.replace(origin, "https://wrong.example"),
         url.replace("/join/", ".other.example/join/"), url.replace("#", "?"),
         url.replace("9999999999999", "1000000000000"), format!("{url}\n{url}"),
