@@ -9,23 +9,54 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn instructions(handle: &str) -> Result {
+/// What a watcher may say. Each is fixed text with no word from the peer.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    Request,
+    Message,
+    Closed,
+}
+
+pub(super) fn instructions(handle: &str, kind: Kind) -> Result {
     let me = super::super::identity()?.ok_or("missing agent session")?;
     if me.agent.wake != Wake::Push {
+        let partner = if kind == Kind::Request { "a link request" } else { "a link session" };
         out!(
             "{}",
-            me.agent.listen(
-                &format!("pair remote watch {handle}"),
-                "a link request",
-                &me.session
-            )
+            me.agent.listen(&format!("pair remote watch {handle}"), partner, &me.session)
         );
-        out!("This watch ends after one request. Do not restart it after a notice.");
+        if kind == Kind::Request {
+            out!("This watch ends after one request. Do not restart it after a notice.");
+        } else {
+            out!(
+                "This watch prints one fixed line when a message arrives or the session closes, never the message. Read with pair remote log {handle}, then start the watch again."
+            );
+        }
         return Ok(());
     }
+    spawn(&me.agent, handle)?;
+    if kind == Kind::Request {
+        out!("Watching for one request. If no notice arrives, check pair remote status {handle}");
+    } else {
+        out!("Watching for messages. If no notice arrives, check pair remote log {handle}");
+    }
+    Ok(())
+}
+
+/// After a queued agent has read what a notice announced. Says nothing:
+/// the caller has just printed the transcript.
+pub(super) fn again(handle: &str) {
+    if let Ok(Some(me)) = super::super::identity()
+        && me.agent.wake == Wake::Push
+    {
+        let _ = spawn(&me.agent, handle);
+    }
+}
+
+fn spawn(agent: &crate::agents::Agent, handle: &str) -> Result {
     // The process has no interactive input and inherits this exact session.
     // It rereads local credentials itself. No URL or token goes in argv.
-    super::super::state::push_config(&me.agent)?;
+    super::super::state::push_config(agent)?;
     let binary = std::env::current_exe().map_err(|e| e.to_string())?;
     Command::new(binary)
         .args(["remote", "watch", handle])
@@ -35,7 +66,6 @@ pub(super) fn instructions(handle: &str) -> Result {
         .process_group(0)
         .spawn()
         .map_err(|_| "could not start request watcher")?;
-    out!("Watching for one request. If no notice arrives, check pair remote status {handle}");
     Ok(())
 }
 
@@ -62,8 +92,12 @@ impl Outcome {
 
 // Err means no process started. Once spawned, even a nonzero exit may
 // follow successful delivery. Never allow that case to trigger a retry.
-pub(super) fn deliver(handle: &str) -> Result<Outcome> {
-    let text = format!("Pair link · join request · check pair remote status {handle}");
+pub(super) fn deliver(handle: &str, kind: Kind) -> Result<Outcome> {
+    let text = match kind {
+        Kind::Request => format!("Pair link · join request · check pair remote status {handle}"),
+        Kind::Message => format!("Pair link · new message · read pair remote log {handle}"),
+        Kind::Closed => format!("Pair link · session closed · run pair remote end {handle}"),
+    };
     let me = super::super::identity()?.ok_or("missing agent session")?;
     let (push, _) = super::super::state::push_config(&me.agent)?;
     let Some(command) = push else {

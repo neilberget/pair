@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "pair"
-version = "0.6.0-pilot.2"
+version = "0.6.0-pilot.3"
 dependencies = [
  "base64 0.22.1",
  "curve25519-dalek",

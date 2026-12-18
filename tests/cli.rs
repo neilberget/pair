@@ -1057,7 +1057,9 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
 fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     let w = World::new();
     let help = w.ok(CLAUDE, &["remote", "--help"]);
-    assert!(help.contains("wait timeout keeps your handle"));
+    assert!(help.contains("wait timeout exits 3 and keeps your handle"));
+    assert!(help.contains("one fixed notice of a request, a message or the end, no peer text"));
+    assert!(help.contains("the other side's text"));
     assert!(help.contains("ask the starter to close that link"));
     assert!(help.contains("check pair remote log HANDLE. Do not resend."));
     assert!(help.contains("clean-links --confirm"));
@@ -1104,6 +1106,8 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
         assert!(result.code != 0 && result.err.contains("--confirm") && !result.err.contains(&key));
     }
     assert_ne!(w.run(CLAUDE, &["join", &url]).code, 0);
-    assert_ne!(w.run(CLAUDE, &["remote", "share"]).code, 0);
+    // A profile that can only join says what starting needs, and leaves nothing behind.
+    let share = w.run(CLAUDE, &["remote", "share"]);
+    assert!(share.code != 0 && share.err.contains("Starting needs a starter profile from whoever runs the relay"));
     assert!(!w.state().join("links").exists());
 }

@@ -49,12 +49,15 @@ export class LinkClosed extends Error {}
 
 // Keep the event loop free for the local harness. Never propagate child
 // diagnostics, command lines, URLs, profiles or message text on failure.
-export function invoke(binary, client, args, input, refusal) {
+export function invoke(binary, client, args, input, refusal, timedOut) {
   return new Promise((resolve, reject) => {
     const child = execFile(binary, ['remote', ...args], {
       cwd: client.HOME, env: client, encoding: 'utf8', timeout: 45000, killSignal: 'SIGKILL',
     }, (error, stdout, stderr) => {
-      if (refusal ? error?.code === 1 && stderr.includes(refusal) : !error) resolve(stdout)
+      // A wait that only ran out of time exits 3. Its text says so.
+      if (timedOut ? error?.code === 3 && stdout.startsWith('Wait timed out.')
+        : refusal ? error?.code === 1 && stderr.includes(refusal)
+        : !error || (error.code === 3 && args[0] === 'wait')) resolve(stdout)
       else if (!refusal && error?.code === 1 &&
         stderr.includes('link closed or expired. Use remote end to remove its local keys')) reject(new LinkClosed())
       else reject(new Error())
@@ -93,6 +96,8 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
     }
     const handle = text => text.match(/\bl[0-9a-f]{16}\b/)?.[0]
     const fixedNotice = id => 'Pair link · join request · check pair remote status ' + id
+    const messageNotice = id => 'Pair link · new message · read pair remote log ' + id
+    const closedNotice = id => 'Pair link · session closed · run pair remote end ' + id
     const delivery = (thread, id) => `queue\n--thread=${thread}\n--message=${fixedNotice(id)}\n`
     const question = 'How many seconds are in four minutes?'
     const answer = '240'
@@ -157,7 +162,8 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         await run('requiring starter consent', starter, ['accept', a, request], null, '--confirm')
         await run('rejecting a different request', starter, ['accept', a, wrong, '--confirm'], null, 'request')
         await run('refusing early messages', guest, ['send', b], 'blocked', 'must approve')
-        await run('accepting the exact request', starter, ['accept', a, request, '--confirm'])
+        const accepted = await run('accepting the exact request', starter, ['accept', a, request, '--confirm'])
+        check(accepted.includes(push ? 'Watching for messages' : 'pair remote watch ' + a))
         if (recovery) faults.failNextRead(503)
         const ready = await run('waiting for approval', guest, ['wait', b])
         check(/\bconnected\b/i.test(ready))
@@ -168,11 +174,20 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
           check(receipt.includes('sent · 1 of 40') && !receipt.includes(question))
           const stored = JSON.parse(await run('recovering the sent question', starter, ['log', a]))
           check(stored.length === 1 && stored[0].side === 'starter' && stored[0].text === question)
+          // Its own message is not what a starter waits for. Running out of
+          // time is neither success nor an error, and the handle stays good.
+          step = 'timing out without a reply'
+          const idle = await invoke(binary, starter, ['wait', a, '--after', '0'], null, null, true)
+          check(idle.includes('1 of 40 messages'))
         } else {
           await run('sending the question', starter, ['send', a], question)
         }
         const waiting = await run('waiting for the first message', guest, ['wait', b, '--after', '0'])
         check(waiting.includes('1 of 40') && !waiting.includes(question))
+        check(/About \d+s left in this session/.test(waiting))
+        // A watcher says only that something came. Reading stays explicit.
+        const told = await run('receiving the fixed message notice', guest, ['watch', b])
+        check(told.trim() === messageNotice(b))
         const received = JSON.parse(await run('reading the question', guest, ['log', b]))
         check(received.length === 1 && received[0].side === 'starter' && received[0].text === question)
         if (recovery) {
@@ -183,12 +198,20 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         } else {
           await run('sending the reply', guest, ['send', b], answer)
         }
+        if (!push) {
+          const told = await run('receiving the reply notice', starter, ['watch', a])
+          check(told.trim() === messageNotice(a))
+        }
         const log = JSON.parse(await run('reading the reply', starter, ['log', a]))
         check(log.length === 2 && log[0].side === 'starter' && log[0].text === question &&
           log[1].side === 'guest' && log[1].text === answer)
         const [peer, ownID, peerID] = closer === starter ? [guest, a, b] : [starter, b, a]
         await run('ending the pair', closer, ['end', ownID])
         await run('checking peer revocation', peer, ['status', peerID], null, 'link closed or expired')
+        if (peer === guest || !push) {
+          const closed = await run('receiving the fixed closure notice', peer, ['watch', peerID])
+          check(closed.trim() === closedNotice(peerID))
+        }
         await run('removing peer state', peer, ['end', peerID])
         a = b = undefined
         await run('rejecting replay after closure', other, ['connect', '--confirm'], link, 'link closed or expired')

@@ -27,6 +27,8 @@ const EXPIRED: &str = "link appears expired. Check your device clock and ask for
 const CLOCK: &str = "link time differs from the relay. Check your device clock before trying again";
 const USAGE: &str = "invalid link command. See pair remote --help";
 const LIMIT: usize = 40;
+// What `wait` exits with when nothing came in time. 1 is an error and 2 bad usage.
+const TIMED_OUT: i32 = 3;
 
 fn check(ok: bool) -> Result {
     ok.then_some(()).ok_or_else(|| INVALID.into())
@@ -134,6 +136,12 @@ struct Session {
     notified: bool,
     #[serde(default)]
     notice: Option<notice::Outcome>,
+    // How many messages the last log printed, and how many a notice has
+    // already announced. A watcher speaks only of later peer messages.
+    #[serde(default)]
+    shown: usize,
+    #[serde(default)]
+    told: usize,
 }
 
 #[derive(Deserialize)]
@@ -211,7 +219,7 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
         let credential = profile
             .creator
             .as_deref()
-            .ok_or("this client can join only. Sharing requires a private starter profile")?;
+            .ok_or("this computer can join a remote session but not start one. Starting needs a starter profile from whoever runs the relay, saved as ~/.config/pair/links.json")?;
         creator(credential)?;
         (
             STARTER,
@@ -251,6 +259,8 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             seen: vec![],
             notified: false,
             notice: None,
+            shown: 0,
+            told: 0,
         };
         file.save(&s).inspect_err(|_| withdraw(&s.token))?;
         Ok(s)
@@ -271,12 +281,15 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
                     "I would like to join a remote pair session. Please read the instructions at {} and follow them.",
                     s.url
                 );
-                if notice::instructions(&handle).is_err() {
+                if notice::instructions(&handle, notice::Kind::Request).is_err() {
                     out!("No background notice available. Check pair remote status {handle}");
                 }
             } else {
                 out!("pending · {handle} · waiting for starter approval. Do not join again.");
                 out!("Check with pair remote wait {handle}");
+                if notice::instructions(&handle, notice::Kind::Message).is_err() {
+                    out!("No background notice available. Use pair remote wait {handle} --after N");
+                }
             }
             Ok(())
         }
@@ -371,9 +384,10 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
     let api = Api::new(api::profile()?.origin);
     let watching = matches!(action, Action::Watch);
-    let until = Instant::now() + Duration::from_secs(if watching { 600 } else { 30 });
+    let started = Instant::now();
     let mut backoff = Duration::from_secs(1);
     let mut retries = [1, 2, 4].into_iter();
+    let mut timed_out = false;
     loop {
         let file = Record::open(handle)?;
         let mut s: Session = file.read()?;
@@ -389,9 +403,19 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
             &s.approved.as_ref().ok_or(INVALID)?.key
         };
         check(handle == format!("l{}", fingerprint(own_key)))?;
-        if watching && (s.side != STARTER || s.notified || s.approved.is_some()) {
+        // A starter without a decision watches for the one request. After
+        // that, and for a guest, a watcher speaks of new peer messages.
+        let messages = watching && (s.side == GUEST || s.approved.is_some());
+        if watching && !messages && s.notified {
             return Ok(());
         }
+        // An invitation lasts ten minutes and a session fifteen more.
+        let until = started
+            + Duration::from_secs(match (watching, messages) {
+                (false, _) => 30,
+                (true, false) => 600,
+                (true, true) => 1560,
+            });
         if matches!(action, Action::End) {
             let closed = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
             match closed {
@@ -419,6 +443,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 backoff = (2 * backoff).min(Duration::from_secs(8));
                 continue;
             }
+            Err(RelayError::Closed) if messages => {
+                drop(file);
+                // Fixed text and no retry: the session is over either way.
+                notice::deliver(handle, notice::Kind::Closed)?;
+                return Ok(());
+            }
             result => result?,
         };
         backoff = Duration::from_secs(1);
@@ -428,6 +458,34 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
         if count != before {
             file.save(&s)?;
         }
+        if messages {
+            let from = s.shown.max(s.told);
+            let fresh = verified.log.iter().skip(from).any(|m| m["side"] != s.side.as_str());
+            if fresh {
+                // Claim before delivery, as for a request: a slow or uncertain
+                // queue must never lead another watcher to repeat this notice.
+                let before = s.told;
+                s.told = count;
+                file.save(&s)?;
+                drop(file);
+                if notice::deliver(handle, notice::Kind::Message).is_err() {
+                    // No child was started. Let a later watcher announce it.
+                    let file = Record::open(handle)?;
+                    let mut current: Session = file.read()?;
+                    check(current.owner == owner && current.token == s.token)?;
+                    current.told = before;
+                    file.save(&current)?;
+                    return Err(format!("notice not started. Check pair remote log {handle}"));
+                }
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Ok(());
+            }
+            drop(file);
+            sleep(Duration::from_secs(2));
+            continue;
+        }
         if watching {
             if verified.request.is_some() {
                 // Claim before delivery. A slow or uncertain local queue
@@ -436,7 +494,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 s.notice = Some(notice::Outcome::Unconfirmed);
                 file.save(&s)?;
                 drop(file);
-                let outcome = notice::deliver(handle);
+                let outcome = notice::deliver(handle, notice::Kind::Request);
                 // Never overwrite an approval or message received during
                 // the handoff. Reopen and update only this same session.
                 let file = Record::open(handle)?;
@@ -481,8 +539,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
             continue;
         }
         if let Action::Wait(after) = action {
+            // A message of our own after the N seen is not what we wait for.
             let ready = match after {
-                Some(n) => count > n,
+                Some(n) => verified.log.iter().skip(n).any(|m| m["side"] != s.side.as_str()),
                 None => verified.request.is_some() || state.phase == "connected",
             };
             if !ready && Instant::now() < until {
@@ -491,18 +550,19 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 sleep(Duration::from_secs(1));
                 continue;
             }
-            if !ready {
+            timed_out = !ready;
+            if timed_out {
                 out!("Wait timed out. Keep this handle and wait again.");
             }
         }
         match action {
             Action::Status | Action::Wait(_) => {
                 out!("{} · {handle} · {count} of {LIMIT} messages", state.phase);
+                let left = state.expires.saturating_sub(now()).div_ceil(1000);
                 if state.phase == "pending" {
-                    out!(
-                        "About {}s left to approve",
-                        state.expires.saturating_sub(now()).div_ceil(1000)
-                    );
+                    out!("About {left}s left to approve");
+                } else if state.phase == "connected" {
+                    out!("About {left}s left in this session");
                 }
                 if let Some(request) = verified.request {
                     if let Some(outcome) = s.notice {
@@ -526,9 +586,20 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 let result: Value = api.call(&format!("{id}/accept"), &s.token, Some(body))?;
                 check(result["phase"] == "connected")?;
                 out!("connected · {handle}");
+                if notice::instructions(handle, notice::Kind::Message).is_err() {
+                    out!("No background notice available. Use pair remote wait {handle} --after N");
+                }
             }
             Action::Log => {
+                // A notice was given for what is read now, so its watcher has
+                // ended. A queued agent cannot start the next one itself.
+                let announced = s.told > s.shown;
+                s.shown = count;
+                file.save(&s)?;
                 out!("{}", Value::Array(verified.log));
+                if announced && state.phase == "connected" {
+                    notice::again(handle);
+                }
             }
             Action::Send(ref text) => {
                 if state.phase != "connected" {
@@ -568,6 +639,10 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 );
             }
             Action::Watch | Action::End => unreachable!(),
+        }
+        if timed_out {
+            // Not a failure, and not the message a script was waiting for.
+            std::process::exit(TIMED_OUT);
         }
         return Ok(());
     }
@@ -670,6 +745,8 @@ mod tests {
             seen: vec![],
             notified: false,
             notice: None,
+            shown: 0,
+            told: 0,
         };
         let mut state = Status {
             phase: "pending".into(),

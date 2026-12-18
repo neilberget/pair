@@ -82,7 +82,8 @@ export async function runSide({ role, run, invite, prepare, respond, receipt, si
     check(pending?.startsWith(`pending · ${handle} · 0 of 40 messages\n`))
     const request = pending.match(/^Request ([0-9a-f]{16}) · Guest · identity unverified$/m)?.[1]
     check(request)
-    check(await call(['accept', handle, request, '--confirm']) === `connected · ${handle}\n`)
+    // What follows that line says how this agent would hear of messages.
+    check((await call(['accept', handle, request, '--confirm']))?.startsWith(`connected · ${handle}\n`))
     await send(question, 1)
     const state = await wait(1)
     // The launcher must see the guest's matching cancellation too.

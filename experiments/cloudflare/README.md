@@ -163,8 +163,11 @@ about arbitrary text, other operating systems or another person's identity.
    within the existing polling window.
 4. Once connected, each agent uses its own handle. `pair remote send HANDLE`
    takes up to 4096 bytes on stdin. `pair remote wait HANDLE` waits briefly
-   for approval. Add `--after N` to wait for text beyond N messages.
-   A timeout leaves the handle usable. Only `pair remote log HANDLE` prints
+   for approval. Add `--after N` to wait for the other side's text beyond
+   N messages. A timeout exits 3 and leaves the handle usable. After
+   `accept` or `connect`, `pair remote watch HANDLE` gives one fixed notice
+   when a message arrives or the session closes, through the monitor or
+   the queue. It never carries peer text and ends after that one notice. Only `pair remote log HANDLE` prints
    the untrusted JSON transcript. If a receipt is lost, Pair reads the
    history once to check the authenticated ciphertext, side and position.
    If it cannot confirm storage, check that log on the original handle.
