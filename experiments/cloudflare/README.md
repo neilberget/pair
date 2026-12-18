@@ -40,6 +40,49 @@ is separate from the deployed entry point, `worker.mjs`.
 The shared registry and older Node client have their own suite. Run
 `node --test --test-concurrency=3 experiments/links/*.test.mjs`.
 
+## Review a question and reply on one Mac
+
+Try the sharing decisions with a made-up example. One person plays both
+sides. This uses the local debug build above and the Apple silicon Mac
+prerequisites below. Run from the repository root.
+
+```sh
+experiments/cloudflare/discuss.sh target/debug/pair --review
+```
+
+1. **Starter** · Edit the example brief or keep the picnic example. This
+   goes only to a fresh on-device model. Check the draft and edit the
+   exact question you want the guest to see. Stop here to leave without
+   creating an invitation.
+2. **Guest** · Read the question alongside a reply from a second fresh
+   model. It received the sent question alone. Check the answer, including
+   any calculations. Edit it or stop to close both clients without a reply.
+3. **Starter** · After a reply, the supervisor compares both transcripts,
+   ends both clients and shows the two messages together. The receipt is
+   temporary. No transcript is printed in the terminal.
+
+Use one line of 1 to 360 printable ASCII characters without leading or
+trailing spaces. The model helper converts common typographic quotes and
+dashes before review. The supervisor sends edits unchanged. It rejects
+invalid text and gives each dialog three minutes. Stopping cannot retract
+text a client already received.
+
+The supervisor simulates joining and accepting a single local invitation
+between two disposable clients. The dialogs control message contents.
+This run cannot take an operator file or contact the hosted pilot.
+Independent owners, identity checks and a real handoff are still untested.
+
+To test the same client path without a desktop or an Apple model, run
+`node experiments/cloudflare/local-review.mjs target/debug/pair`. This
+separate fixture supplies fixed edits, exercises each stop point and
+checks send and close counts. It also tests interruption and an invalid
+guest draft. It never opens a dialog.
+
+On the Mac, `experiments/cloudflare/discuss.sh target/debug/pair --check-review`
+also checks the child policy and the four AppKit views offscreen. It
+runs the client fixture with two real model turns and fixed edits.
+This checks the code separately from a human's experience of the dialogs.
+
 ## Rehearse two isolated model turns
 
 This separate macOS experiment tests what a guest can do with a single
@@ -72,8 +115,9 @@ model IPC. The harness rejects an extra file request before inference.
 Only the expected question and mathematically correct answer can be sent.
 It never falls back to a model with tools or a less restrictive policy.
 
-The policy depends on macOS services and can stop working after an OS
-change. The test covers the model child on this machine. The supervisor,
+Both rehearsals use the same child policy. It depends on macOS services
+and can stop working after an OS change. The test covers the model child
+on this machine. The supervisor, review dialogs,
 native clients and system model service remain trusted. Ordinary agent
 sessions keep their usual privileges. This experiment gives no assurance
 about arbitrary text, other operating systems or another person's identity.

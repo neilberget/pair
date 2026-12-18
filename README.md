@@ -152,9 +152,10 @@ This works offline and cannot close a relay session.
 
 See the [pilot tests and provisioning notes](experiments/cloudflare/README.md)
 and `pair remote --help`. Remote commands need separate tool permission.
-The separate [macOS model rehearsal](experiments/cloudflare/README.md#rehearse-two-isolated-model-turns)
-tests a single timer exchange without giving either model access to tools.
-It does not change the permissions of an existing agent.
+In a separate [Mac rehearsal](experiments/cloudflare/README.md#review-a-question-and-reply-on-one-mac)
+you can play both sides, edit a question and reply, or stop before either
+send. It uses two fresh models without tools and a relay on your Mac.
+Your existing agent keeps its usual permissions.
 </details>
 
 <details>
