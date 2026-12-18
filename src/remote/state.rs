@@ -208,7 +208,7 @@ impl Channel {
             }
         }
         st.repeat_of = repeat_of.map(str::to_owned);
-        let channel = Self::allocate()?;
+        let channel = Self::allocate(&st)?;
         // Write the pointer first, under the registry lock. A killed writer
         // cannot leave a live reservation that the waiter can never find.
         if let Some(prior) = previous {
@@ -251,7 +251,7 @@ impl Channel {
         Ok(Some((ch, st)))
     }
 
-    fn allocate() -> Result<Self> {
+    fn allocate(state: &State) -> Result<Self> {
         let parent = root()?;
         match DirBuilder::new().mode(0o700).create(&parent) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -260,7 +260,47 @@ impl Channel {
         let id = format!("r{}", store::new_id()?);
         let dir = parent.join(&id);
         at(&dir, DirBuilder::new().mode(0o700).create(&dir))?;
+        // Publish the immutable owner before state.json. If that snapshot
+        // later becomes unreadable, other sessions can still pair locally.
+        let path = dir.join("reservation");
+        let mut file = at(
+            &path,
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path),
+        )?;
+        let owner = (&id, &state.agent, &state.session);
+        serde_json::to_writer(&mut file, &owner).map_err(|e| e.to_string())?;
+        at(&path, file.sync_all())?;
         Ok(Self { id, dir })
+    }
+
+    /// Only a valid record for this handle can disambiguate a damaged
+    /// snapshot. Older previews have none. Never use this to grant access.
+    fn reserved_for_another(&self, me: &Me) -> bool {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.dir.join("reservation"))
+        else {
+            return false;
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+        {
+            return false;
+        }
+        let Ok((id, agent, session)) = serde_json::from_reader::<_, (String, String, String)>(file)
+        else {
+            return false;
+        };
+        id == self.id
+            && !agent.is_empty()
+            && !session.is_empty()
+            && (agent != me.agent.id || session != me.session)
     }
 
     fn save(&self, state: &State) -> Result {
@@ -364,7 +404,12 @@ pub(super) fn ids() -> Result<Vec<String>> {
 /// don't see remote folders. Never create a joinable local meta.json here.
 pub fn reserved(me: &Me) -> Result<Option<String>> {
     for id in ids()? {
-        let s = Channel::open(&id)?.read()?;
+        let ch = Channel::open(&id)?;
+        let s = match ch.read() {
+            Ok(s) => s,
+            Err(_) if ch.reserved_for_another(me) => continue,
+            Err(e) => return Err(e),
+        };
         if s.matches(me) && s.ended.is_none() {
             return Ok(Some(id));
         }
@@ -401,7 +446,7 @@ pub(super) fn repeat_join(previous: &State, until: u64) -> Result<(Channel, Stat
         return Err("push program or agent home differs from the prepared session".into());
     }
     st.role = Some(Role::Joiner);
-    let ch = Channel::allocate()?;
+    let ch = Channel::allocate(&st)?;
     let bridge = ch.exclusive("bridge")?.ok_or("bridge already running")?;
     ch.save(&st)?;
     Ok((ch, st, bridge))

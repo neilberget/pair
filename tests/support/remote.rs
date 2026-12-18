@@ -454,6 +454,43 @@ fn extension_needs_the_starters_terminal_and_both_copies() {
 }
 
 #[test]
+fn a_damaged_remote_snapshot_only_blocks_its_own_session() {
+    let w = World::new();
+    let id = prepare(&w, CLAUDE);
+    let dir = w.state().join("remote").join(&id);
+    let path = dir.join("state.json");
+    let snapshot = fs::read(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+
+    let other = &[("CLAUDE_CODE_SESSION_ID", "claude-other")];
+    w.pair(other, GROK);
+    w.ok(other, &["say", "still local"]);
+    assert!(w.ok(GROK, &["log"]).contains("still local"));
+    w.ok(GROK, &["end"]);
+    assert!(w.run(CLAUDE, &["start"]).err.contains("state.json"));
+    assert!(
+        w.run(other, &["status", "--pair", &id])
+            .err
+            .contains("state.json")
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+
+    // Without independent evidence of the reserved session, fail closed.
+    let reservation = dir.join("reservation");
+    assert_eq!(mode(&reservation), 0o600);
+    for invalid in ["{", r#"["different", "claude", "claude-1"]"#] {
+        fs::write(&reservation, invalid).unwrap();
+        assert!(w.run(other, &["start"]).err.contains("state.json"));
+    }
+    fs::remove_file(&reservation).unwrap();
+    assert!(w.run(other, &["start"]).err.contains("state.json"));
+    // A healthy older preparation still reserves its session.
+    fs::write(&path, snapshot).unwrap();
+    assert!(w.run(CLAUDE, &["start"]).err.contains("reserved"));
+    w.ok(other, &["start"]);
+}
+
+#[test]
 fn expired_preparation_releases_reservation_without_a_bridge() {
     let w = World::new();
     let id = prepare(&w, GROK);

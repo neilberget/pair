@@ -86,8 +86,8 @@ fn unusable(s: &State) -> Option<&str> {
 }
 
 /// Those that can still be connected, newest first. Never empty. Drops each
-/// used session, with its transcript, before the next is read. Like
-/// `state::reserved`, stops at one that cannot be read.
+/// used session, with its transcript, before the next is read. The owner
+/// can select any session, so an unreadable candidate stops selection.
 fn fresh(all: impl Iterator<Item = Result<Prepared>>) -> Result<Vec<Prepared>> {
     let mut fresh = vec![];
     let mut latest = (0, String::new());
