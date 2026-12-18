@@ -136,6 +136,27 @@ impl Channel {
             .map_err(|_| BAD_PROOF.into())
     }
 
+    // What a side's agent has been shown: these ciphertexts, in this order.
+    // The relay stores the tag and cannot make one.
+    fn shown(&self, side: &str, hashes: &[String]) -> Result<(hmac::Key, Vec<u8>)> {
+        let info = [b"read/".as_slice(), role(side)?.as_bytes()];
+        let key = self.prk.expand(&info, hmac::HMAC_SHA256).map_err(|_| BAD_KEY)?;
+        let mut data = self.binding.to_vec();
+        data.extend(serde_json::to_vec(hashes).map_err(|_| BAD_KEY)?);
+        Ok((key.into(), data))
+    }
+
+    pub(super) fn receipt(&self, hashes: &[String]) -> Result<String> {
+        let (key, data) = self.shown(self.side, hashes)?;
+        Ok(B64.encode(hmac::sign(&key, &data).as_ref()))
+    }
+
+    pub(super) fn verify_receipt(&self, side: &str, hashes: &[String], receipt: &str) -> Result {
+        let tag = decode(receipt).map_err(|_| BAD_PROOF)?;
+        let (key, data) = self.shown(side, hashes)?;
+        hmac::verify(&key, &data, &tag[..]).map_err(|_| BAD_PROOF.into())
+    }
+
     fn message(&self, side: &str, index: usize) -> Result<(aead::LessSafeKey, aead::Aad<Vec<u8>>)> {
         if index >= MESSAGES {
             return Err(BAD_BOX.into());
@@ -308,6 +329,23 @@ mod tests {
             corrupted[i] ^= 1;
             assert!(a.open("guest", 1, &B64.encode(corrupted)).is_err());
         }
+    }
+
+    #[test]
+    fn a_receipt_covers_one_side_and_these_exact_messages() {
+        let (a, b) = (fixed("starter"), fixed("guest"));
+        let seen = ["one".to_owned(), "two".to_owned()];
+        let receipt = b.receipt(&seen).unwrap();
+        a.verify_receipt("guest", &seen, &receipt).unwrap();
+        assert_ne!(receipt, a.receipt(&seen).unwrap());
+        assert_ne!(receipt, b.proof().unwrap());
+        assert!(a.verify_receipt("starter", &seen, &receipt).is_err());
+        assert!(a.verify_receipt("guest", &seen[..1], &receipt).is_err());
+        assert!(a.verify_receipt("guest", &["one".into(), "other".into()], &receipt).is_err());
+        assert!(a.verify_receipt("guest", &seen, &format!("{receipt}=")).is_err());
+        let sk = B64.encode(bytes::<32>(0));
+        let other = Channel::new(&url().replace("1700", "1701"), "starter", &sk, A, B, "Guest");
+        assert!(other.unwrap().verify_receipt("guest", &seen, &receipt).is_err());
     }
 
     #[test]

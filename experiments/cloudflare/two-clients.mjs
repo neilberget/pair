@@ -1,6 +1,6 @@
 // Operator-supervised trial. Neither client receives the operator bindings.
 // Only the share URL travels from one disposable profile to another.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync,
@@ -54,8 +54,8 @@ export function invoke(binary, client, args, input, refusal, timedOut) {
     const child = execFile(binary, ['remote', ...args], {
       cwd: client.HOME, env: client, encoding: 'utf8', timeout: 45000, killSignal: 'SIGKILL',
     }, (error, stdout, stderr) => {
-      // A wait that only ran out of time exits 3. Its text says so.
-      if (timedOut ? error?.code === 3 && stdout.startsWith('Wait timed out.')
+      // A wait or receive that only ran out of time exits 3. Its text says so.
+      if (timedOut ? error?.code === 3 && /^(Wait timed out|Nothing new)/.test(stdout)
         : refusal ? error?.code === 1 && stderr.includes(refusal)
         : !error || (error.code === 3 && args[0] === 'wait')) resolve(stdout)
       else if (!refusal && error?.code === 1 &&
@@ -65,6 +65,27 @@ export function invoke(binary, client, args, input, refusal, timedOut) {
     child.stdin?.on('error', () => {}) // Early refusal can close stdin before the write.
     child.stdin?.end(input)
   })
+}
+
+// A watch that runs for a whole session. Only its fixed lines are kept.
+export function follow(binary, client, handle) {
+  const lines = []
+  const child = spawn(binary, ['remote', 'watch', handle], {
+    cwd: client.HOME, env: client, stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  let rest = ''
+  child.stdout.setEncoding('utf8').on('data', text => {
+    const parts = (rest + text).split('\n')
+    rest = parts.pop()
+    lines.push(...parts)
+  })
+  const ended = new Promise(resolve => child.once('close', code => resolve(code)))
+  const reach = async count => {
+    const deadline = Date.now() + 20000
+    while (lines.length < count && Date.now() < deadline) await delay(100)
+    return lines.slice()
+  }
+  return { reach, ended, stop: () => child.kill('SIGKILL') }
 }
 
 // Only a test harness can substitute an explicit numeric loopback origin.
@@ -96,8 +117,18 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
     }
     const handle = text => text.match(/\bl[0-9a-f]{16}\b/)?.[0]
     const fixedNotice = id => 'Pair link · join request · check pair remote status ' + id
-    const messageNotice = id => 'Pair link · new message · read pair remote log ' + id
+    const messageNotice = (id, count) =>
+      `Pair link · new message · ${count} so far · read pair remote receive ${id}`
     const closedNotice = id => 'Pair link · session closed · run pair remote end ' + id
+    const unusedNotice = id =>
+      'Pair link · link ended unused · for a fresh one run pair remote share --again ' + id
+    const same = (lines, expected) => lines.length === expected.length &&
+      lines.every((line, i) => line === expected[i])
+    const queue = async text => {
+      const deadline = Date.now() + 15000
+      while (!readFileSync(queued, 'utf8').includes(text) && Date.now() < deadline) await delay(100)
+      return readFileSync(queued, 'utf8')
+    }
     const delivery = (thread, id) => `queue\n--thread=${thread}\n--message=${fixedNotice(id)}\n`
     const question = 'How many seconds are in four minutes?'
     const answer = '240'
@@ -117,12 +148,15 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         a = handle(shared)
         const url = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
         check(a && url && /^\/join\/[a-zA-Z0-9_-]{43}#[0-9]{13}\.[a-zA-Z0-9_-]{43}$/.test(url.slice(origin.length)))
+        // The starter can say when the link runs out, and how to replace it.
+        check(/expires at \d\d:\d\d( \S+)?, in 10 minutes\n/.test(shared) &&
+          shared.includes('pair remote share --again ' + a))
         // The starter's agent passes on one line, which the guest pastes into their own agent.
         check(shared.includes('\nI would like to join a remote pair session. Please read the instructions at ' +
           url + ' and follow them.\n'))
         const link = url + '\n'
         const inspected = await run('inspecting', guest, ['inspect'], link)
-        check(inspected.includes(new URL(origin).hostname))
+        check(inspected.includes(new URL(origin).hostname) && /s left, until \d\d:\d\d/.test(inspected))
         await run('requiring guest consent', guest, ['connect'], link, '--confirm')
         const forged = link.replace(/(#[0-9]+\.)(.)/, (_, prefix, first) =>
           prefix + (first === 'A' ? 'B' : 'A'))
@@ -143,15 +177,14 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         if (push) {
           step = 'receiving one fixed notice in the simulated queue'
           check(shared.includes('Watching for one request'))
-          const deadline = Date.now() + 10000
-          while (!readFileSync(queued, 'utf8') && Date.now() < deadline) await delay(100)
-          check(readFileSync(queued, 'utf8') === delivery(starter.CODEX_THREAD_ID, a))
+          check(await queue(fixedNotice(a)) === delivery(starter.CODEX_THREAD_ID, a))
         } else {
           if (recovery) faults.failNextRead(429)
-          const watch = await run('receiving the fixed join notice', starter, ['watch', a])
+          const watch = await run('receiving the fixed join notice', starter, ['watch', a, '--once'])
           check(watch.trim() === fixedNotice(a))
         }
-        const duplicate = await run('suppressing duplicate notices', starter, ['watch', a])
+        // In the queue round the first watcher is still running, and a second ends at once.
+        const duplicate = await run('suppressing duplicate notices', starter, ['watch', a, '--once'])
         check(!duplicate.trim())
         if (push) check(readFileSync(queued, 'utf8') === delivery(starter.CODEX_THREAD_ID, a))
         const notice = await run('waiting for the request', starter, ['wait', a])
@@ -186,10 +219,14 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         check(waiting.includes('1 of 40') && !waiting.includes(question))
         check(/About \d+s left in this session/.test(waiting))
         // A watcher says only that something came. Reading stays explicit.
-        const told = await run('receiving the fixed message notice', guest, ['watch', b])
-        check(told.trim() === messageNotice(b))
+        const told = await run('receiving the fixed message notice', guest, ['watch', b, '--once'])
+        check(told.trim() === messageNotice(b, 1))
         const received = JSON.parse(await run('reading the question', guest, ['log', b]))
         check(received.length === 1 && received[0].side === 'starter' && received[0].text === question)
+        // Reading it leaves a receipt. A relay from before receipts gives none.
+        const receipt = await run('checking the receipt', starter, ['status', a])
+        check(port ? receipt.includes('The other agent has been shown your message')
+          : /has been shown your message|No receipt yet/.test(receipt))
         if (recovery) {
           await run('losing both receipt and recovery read', guest, ['send', b], answer,
             `send unconfirmed. Do not resend. Check pair remote log ${b}`)
@@ -198,9 +235,15 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         } else {
           await run('sending the reply', guest, ['send', b], answer)
         }
-        if (!push) {
-          const told = await run('receiving the reply notice', starter, ['watch', a])
-          check(told.trim() === messageNotice(a))
+        if (push) {
+          // The watcher that announced the request is still the only one. It
+          // keeps quiet just after this session's own send, then tells once.
+          step = 'receiving the reply notice in the simulated queue'
+          check((await queue(messageNotice(a, 2))) === delivery(starter.CODEX_THREAD_ID, a) +
+            `queue\n--thread=${starter.CODEX_THREAD_ID}\n--message=${messageNotice(a, 2)}\n`)
+        } else {
+          const told = await run('receiving the reply notice', starter, ['watch', a, '--once'])
+          check(told.trim() === messageNotice(a, 2))
         }
         const log = JSON.parse(await run('reading the reply', starter, ['log', a]))
         check(log.length === 2 && log[0].side === 'starter' && log[0].text === question &&
@@ -209,8 +252,12 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         await run('ending the pair', closer, ['end', ownID])
         await run('checking peer revocation', peer, ['status', peerID], null, 'link closed or expired')
         if (peer === guest || !push) {
-          const closed = await run('receiving the fixed closure notice', peer, ['watch', peerID])
+          const closed = await run('receiving the fixed closure notice', peer, ['watch', peerID, '--once'])
           check(closed.trim() === closedNotice(peerID))
+        } else {
+          step = 'receiving the closure notice in the simulated queue'
+          const all = (await queue(closedNotice(peerID))).split('--message=').slice(1).map(m => m.split('\n')[0])
+          check(same(all, [fixedNotice(a), messageNotice(a, 2), closedNotice(a)]))
         }
         await run('removing peer state', peer, ['end', peerID])
         a = b = undefined
@@ -218,6 +265,86 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
       } finally {
         // On failure, best effort hang-up before removing the private homes.
         if (a) await invoke(binary, starter, ['end', a]).catch(() => {})
+        if (b) await invoke(binary, guest, ['end', b]).catch(() => {})
+      }
+    }
+    {
+      // One watch for a whole session, receive in place of wait and log, and
+      // a fresh link for one that went unused.
+      const owner = home(root, 'live', { origin, creator })
+      let a, b, watcher
+      try {
+        const first = await run('sharing a link that goes unused', owner, ['share'])
+        const old = handle(first)
+        const stale = first.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
+        check(old && stale)
+        a = old
+        watcher = follow(binary, owner, a)
+        b = handle(await run('requesting access before withdrawing', guest, ['connect', '--confirm'], stale + '\n'))
+        check(b && same(await watcher.reach(1), [fixedNotice(a)]))
+        step = 'starting a second watcher'
+        check(!(await invoke(binary, owner, ['watch', a])).trim())
+        await run('withdrawing the request', guest, ['end', b])
+        b = undefined
+        // Neither expiry nor a withdrawn request leaves a session. One fixed line says so.
+        check(same(await watcher.reach(2), [fixedNotice(a), unusedNotice(a)]) && await watcher.ended === 0)
+        const again = await run('replacing the unused link', owner, ['share', '--again', a])
+        a = handle(again)
+        const url = again.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
+        check(a && a !== old && url && url !== stale)
+        await run('forgetting the replaced link', owner, ['status', old], null, 'no link with this handle here')
+        await run('refusing the replaced link', other, ['connect', '--confirm'], stale + '\n', 'link closed or expired')
+        await run('refusing a guest who asks for a link', guest, ['share', '--again', a], null, 'not start one')
+
+        watcher = follow(binary, owner, a)
+        b = handle(await run('requesting access to the fresh link', guest, ['connect', '--confirm'], url + '\n'))
+        check(b && same(await watcher.reach(1), [fixedNotice(a)]))
+        const pending = await run('reading the request', owner, ['status', a])
+        const request = /\bRequest ([0-9a-f]{16})\b/.exec(pending)?.[1]
+        const accepted = await run('accepting with the watch still running', owner, ['accept', a, request, '--confirm'])
+        check(accepted.includes('Your watch is still running') && !accepted.includes('Monitor'))
+        await run('refusing a second link for an accepted session', owner, ['share', '--again', a], null,
+          'without an accepted session')
+        check((await run('waiting for approval', guest, ['wait', b])).includes('connected'))
+
+        // What arrives while a receive waits is its answer, and no notice.
+        // The text is what stands between the markers of a here-document.
+        const text = 'one "two" $HOME `three`\n  four · 五'
+        step = 'receiving while waiting'
+        const waiting = invoke(binary, owner, ['receive', a])
+        await delay(2500)
+        await run('sending formatted text', guest, ['send', b], text + '\n')
+        const got = JSON.parse(await waiting)
+        check(got.length === 1 && got[0].n === 1 && got[0].side === 'guest' && got[0].text === text)
+        await run('replying', owner, ['send', a], answer)
+        const reply = JSON.parse(await run('receiving only the unread reply', guest, ['receive', b]))
+        check(reply.length === 1 && reply[0].n === 2 && reply[0].side === 'starter' && reply[0].text === answer)
+        const shown = await run('checking both receipts', owner, ['status', a])
+        check(port ? shown.includes('The other agent has been shown your message')
+          : /has been shown your message|No receipt yet/.test(shown))
+        // An idle agent is told once, with the count, after its own send has settled.
+        await run('sending to an idle agent', guest, ['send', b], question)
+        check(same(await watcher.reach(2), [fixedNotice(a), messageNotice(a, 3)]))
+        const next = JSON.parse(await run('receiving after the notice', owner, ['receive', a]))
+        check(next.length === 1 && next[0].n === 3 && next[0].text === question)
+        if (port) {
+          step = 'receiving nothing new'
+          const idle = await invoke(binary, owner, ['receive', a], null, null, true)
+          check(idle.includes('3 of 40 messages') && !idle.includes(question) &&
+            idle.includes('The other agent has been shown your message'))
+        }
+        await run('ending from the guest', guest, ['end', b])
+        b = undefined
+        // Three events, three lines: nothing for what was read in time, nothing twice.
+        check(same(await watcher.reach(3), [fixedNotice(a), messageNotice(a, 3), closedNotice(a)]) &&
+          await watcher.ended === 0)
+        await run('receiving after closure', owner, ['receive', a], null, 'link closed or expired')
+        await run('removing the starter record', owner, ['end', a])
+        await run('receiving after the end', owner, ['receive', a], null, 'no link with this handle here')
+        a = undefined
+      } finally {
+        watcher?.stop()
+        if (a) await invoke(binary, owner, ['end', a]).catch(() => {})
         if (b) await invoke(binary, guest, ['end', b]).catch(() => {})
       }
     }
@@ -261,14 +388,14 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
             // Start this watcher in the foreground so status can't merely
             // reflect its temporary pre-delivery claim of Unconfirmed.
             writeFileSync(program, stub + 'exit 1\n', { mode: 0o700 })
-            await run('reporting an uncertain delivery', owner, ['watch', a], null, 'Notice delivery unconfirmed')
+            await run('reporting an uncertain delivery', owner, ['watch', a, '--once'], null, 'Notice delivery unconfirmed')
           }
           const expected = retry ? 'Notice queued' : 'Notice delivery unconfirmed'
           const status = await untilNotice(expected)
           const request = /\bRequest [0-9a-f]{16}\b/.exec(status)?.[0]
           const sent = delivery(owner.CODEX_THREAD_ID, a)
           check(request && readFileSync(queue, 'utf8') === sent)
-          const duplicate = await run('suppressing a repeated queue attempt', owner, ['watch', a])
+          const duplicate = await run('suppressing a repeated queue attempt', owner, ['watch', a, '--once'])
           check(!duplicate.trim())
           const current = await run('checking the request after a second watch', owner, ['status', a])
           check(current.includes(expected) && current.includes(request) && current.includes('0 of 40 messages'))
@@ -320,7 +447,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     const env = operator(file)
     await runDemo(binary, env, env.PILOT_ORIGIN, flag === '--pinned-guest')
-    console.log('PASS · two independent clients, both approvals, encrypted replies, session binding, replay refused, either side can end')
+    console.log('PASS · two independent clients, both approvals, encrypted replies, one watch for a session, an unused link replaced, session binding, replay refused, either side can end')
   } catch (error) {
     console.error(error.message.startsWith('Two-client check failed while ') ? error.message :
       'Two-client check failed. Use a trusted Pair binary and a private operator file.')

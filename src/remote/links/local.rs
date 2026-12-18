@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 const DIRECTORY: &str = "use real directories you own under HOME, writable only by you";
 const PROFILE: &str = "invalid ~/.config/pair/links.json. Use a private file you own, mode 0600";
 const STATE: &str = "missing or invalid private link record. Check the local handle";
+const GONE: &str = "no link with this handle here. If you ended that session, a late notice for it needs no action";
 const SAVE: &str = "could not save the private link record";
 const REMOVE: &str = "could not remove the private link record";
 const LIMIT: usize = 64 * 1024;
@@ -120,10 +121,14 @@ fn valid(handle: &str) -> bool {
     handle.len() == 17 && handle.strip_prefix('l').is_some_and(hex)
 }
 
-fn names(handle: &str) -> Result<(CString, CString)> {
-    let name = CString::new(format!("{handle}.json")).map_err(|_| STATE)?;
-    let tmp = CString::new(format!(".{handle}.json.tmp")).map_err(|_| STATE)?;
-    Ok((name, tmp))
+// The record, its scratch copy while being rewritten, and the watcher's lock.
+fn names(handle: &str) -> Result<[CString; 3]> {
+    let name = |text: String| CString::new(text).map_err(|_| STATE);
+    Ok([
+        name(format!("{handle}.json"))?,
+        name(format!(".{handle}.json.tmp"))?,
+        name(format!("{handle}.watch"))?,
+    ])
 }
 
 // The name still leads to this open file, and to nothing shared or foreign.
@@ -189,6 +194,7 @@ pub(super) struct Record {
     dir: File,
     name: CString,
     tmp: CString,
+    watch: CString,
     locked: RefCell<File>,
 }
 
@@ -208,12 +214,14 @@ impl Record {
             return Err("invalid local link handle".into());
         }
         let dir = links(home, create)?.ok_or(STATE)?;
-        let (name, tmp) = names(handle)?;
+        let [name, tmp, watch] = names(handle)?;
         loop {
             let file =
-                open_at(&dir, &name, if create { NEW } else { libc::O_RDWR }).map_err(|_| {
+                open_at(&dir, &name, if create { NEW } else { libc::O_RDWR }).map_err(|e| {
                     if create {
                         "could not reserve a new link handle"
+                    } else if e.kind() == ErrorKind::NotFound {
+                        GONE
                     } else {
                         STATE
                     }
@@ -231,6 +239,7 @@ impl Record {
                 dir,
                 name,
                 tmp,
+                watch,
                 locked: RefCell::new(file),
             };
             record.current()?;
@@ -303,8 +312,29 @@ impl Record {
         self.dir.sync_all().map_err(|_| SAVE.into())
     }
 
+    /// One watcher a link. It holds the returned file for as long as it runs,
+    /// and the lock goes with the process. None: another watcher has it.
+    pub(super) fn watcher(&self) -> Result<Option<File>> {
+        let file =
+            open_at(&self.dir, &self.watch, libc::O_RDWR | libc::O_CREAT).map_err(|_| STATE)?;
+        if !private(&file) {
+            return Err(STATE.into());
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(_) => Err(STATE.into()),
+        }
+    }
+
+    pub(super) fn watched(&self) -> bool {
+        matches!(self.watcher(), Ok(None))
+    }
+
     pub(super) fn remove(self) -> Result {
         self.current()?;
+        // A watcher that still holds this file finds the record gone and stops.
+        let _ = unlink(&self.dir, &self.watch);
         unlink(&self.dir, &self.name)
             .and_then(|_| self.dir.sync_all())
             .map_err(|_| REMOVE.into())
@@ -312,7 +342,7 @@ impl Record {
 }
 
 /// Counts the link records nobody has touched for 30 minutes, and removes them
-/// when asked. A record and its scratch copy count as one. Anything that is not
+/// when asked. A record, its scratch copy and its watcher's lock count as one. Anything that is not
 /// exactly ours, or that may still be in use, is left alone and not counted.
 pub(super) fn stale(remove: bool) -> Result<usize> {
     stale_at(&home()?, remove)
@@ -332,7 +362,7 @@ fn stale_at(home: &Path, remove: bool) -> Result<usize> {
     Ok(count)
 }
 
-// Only the two exact names a handle owns. A read error ends the list early,
+// Only the three exact names a handle owns. A read error ends the list early,
 // which can only leave more behind.
 fn handles(dir: &File) -> Result<BTreeSet<String>> {
     let list = open_at(dir, c".", libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| STATE)?;
@@ -353,7 +383,8 @@ fn handles(dir: &File) -> Result<BTreeSet<String>> {
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         let handle = name.to_str().ok().and_then(|name| {
             let scratch = || name.strip_prefix('.')?.strip_suffix(".json.tmp");
-            name.strip_suffix(".json").or_else(scratch)
+            let record = name.strip_suffix(".json").or_else(scratch);
+            record.or_else(|| name.strip_suffix(".watch"))
         });
         if let Some(handle) = handle.filter(|handle| valid(handle)) {
             found.insert(handle.to_owned());
@@ -370,11 +401,12 @@ fn old(file: &File) -> bool {
 }
 
 fn abandoned(dir: &File, handle: &str, remove: bool) -> Result<bool> {
-    let (name, tmp) = names(handle)?;
+    let names = names(handle)?;
     let mut held = Vec::new();
     // The record first: a writer keeps its lock for as long as a scratch copy
     // is in use, so under that lock an old scratch copy is a dead writer's.
-    for name in [&name, &tmp] {
+    // A running watcher keeps its own file locked, which keeps the handle.
+    for name in &names {
         match open_at(dir, name, libc::O_RDWR) {
             Ok(file) => {
                 // Age is read again under the lock, in case a writer finished
@@ -546,6 +578,46 @@ mod tests {
         r.remove().unwrap();
         assert!(home.record(false).is_err());
         home.record(true).unwrap().remove().unwrap();
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn one_watcher_a_link_until_it_stops_or_the_link_ends() {
+        let home = Home::new();
+        let r = home.record(true).unwrap();
+        r.save(&"keys").unwrap();
+        assert!(!r.watched());
+        let first = r.watcher().unwrap().unwrap();
+        assert!(r.watched() && r.watcher().unwrap().is_none());
+        // Another command sees the same lock, and a running watcher keeps the handle.
+        drop(r);
+        let dir = home.path().parent().unwrap().to_path_buf();
+        for file in dir.read_dir().unwrap() {
+            age(&file.unwrap().path(), 31);
+        }
+        assert_eq!(stale_at(&home.0, true).unwrap(), 0);
+        let r = home.record(false).unwrap();
+        assert!(r.watched());
+        drop(first);
+        assert!(!r.watched() && r.watcher().unwrap().is_some());
+        // Never a lock through a link or on a file that is not privately ours.
+        let lock = dir.join(format!("{HANDLE}.watch"));
+        mode(&lock, 0o644);
+        assert!(r.watcher().is_err() && !r.watched());
+        fs::remove_file(&lock).unwrap();
+        symlink(home.path(), &lock).unwrap();
+        assert!(r.watcher().is_err());
+        fs::remove_file(&lock).unwrap();
+        let held = r.watcher().unwrap().unwrap();
+        r.remove().unwrap();
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+        drop(held);
+        // A lock left behind alone is cleaned up like a record.
+        fs::write(&lock, b"").unwrap();
+        mode(&lock, 0o600);
+        assert_eq!(stale_at(&home.0, true).unwrap(), 0);
+        age(&lock, 31);
+        assert_eq!(stale_at(&home.0, true).unwrap(), 1);
         assert_eq!(dir.read_dir().unwrap().count(), 0);
     }
 

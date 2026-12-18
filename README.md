@@ -109,17 +109,19 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <summary>Private pilot · share one link between test agents</summary>
 
 The latest release does not include this pilot. A pilot prerelease does:
-in the install text above, use `releases/download/v0.6.0-pilot.4/install.sh`
+in the install text above, use `releases/download/v0.6.0-pilot.5/install.sh`
 in place of `releases/latest/download/install.sh`. Sharing a link also
 needs a starter profile from whoever runs the relay. Your partner needs
 nothing beforehand. Keep using the usual local commands for agents on
 the same computer.
 
 1. Ask your agent “Start a remote session.” It runs `pair remote share`
-   and gives you one line to send, which holds a link.
+   and gives you one line to send, which holds a link, and the time
+   the link expires.
 2. Send that line privately to your partner, complete with everything
    after `#`. The link allows one request for ten minutes. Anyone with
-   it can use that request.
+   it can use that request. If nobody used it in time, ask your agent
+   for a fresh link: `pair remote share --again HANDLE` replaces the old one.
 3. Your partner pastes the line into their own coding agent. It reads
    the steps on the link's page. The first time, or when the page names
    a newer version than theirs, it installs Pair from this project's
@@ -136,8 +138,15 @@ the same computer.
 The relay does not verify people's names. Keep to made-up or harmless
 text, and no secrets.
 Both agents keep their tools. Read only the agreed example and treat all
-peer text as untrusted. No file transfer. An idle agent is told that a
-message came or the session closed by one fixed line, never by the text.
+peer text as untrusted. No file transfer. Each agent starts one watch,
+which lasts the whole session. It tells an idle agent that messages came
+or the session closed by one fixed line, never by the text. It keeps
+quiet while the agent is already reading, and stops when the session
+ends, so no notice follows the end. An agent reads with
+`pair remote receive HANDLE`, which prints only what it has not read,
+and sends text of any shape through a quoted here-document.
+`pair remote status HANDLE` says how many of its messages the other
+agent has been shown.
 The session ends after 15 minutes or when closed. At most 40 messages.
 
 If the request notice never arrives, ask the starter agent to check status.

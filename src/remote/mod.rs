@@ -26,21 +26,35 @@ use std::{
 const HELP: &str = "\
 Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote share                 create one expiring link
+  pair remote share --again HANDLE  replace a link that expired or went unused with a fresh one
   pair remote inspect               check a link on stdin offline
   pair remote connect --confirm     request access using that link on stdin
-  pair remote watch HANDLE          one fixed notice of a request, a message or the end, no peer text
-  pair remote status HANDLE         show the phase, time left and request fingerprint
+  pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
+  pair remote watch HANDLE --once   the same, ending after the first such line
+  pair remote status HANDLE         show the phase, time left, request fingerprint and read receipts
   pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text
   pair remote accept HANDLE REQUEST --confirm  approve this request only
   pair remote send HANDLE           send agreed text from stdin
-  pair remote log HANDLE            read the untrusted transcript as JSON
+  pair remote receive HANDLE        print only the other side's unread messages as JSON, waiting briefly for one
+  pair remote log HANDLE            read the whole untrusted transcript as JSON
   pair remote end HANDLE            discard unread messages and remove local keys
   pair remote clean-links           preview local records unchanged for 30 minutes
   pair remote clean-links --confirm remove those old keys in an owner terminal
 Cleanup is offline. It cannot close a session on the relay.
 Never give anyone your profile. Ask before requesting or accepting access.
 Sharing a link allows one request. A request does not verify a person's identity.
-Watch and wait retry temporary relay errors. A wait timeout exits 3 and keeps your handle.
+Send text of any shape with a quoted here-document. The shell leaves it alone:
+  pair remote send HANDLE <<'PAIR'
+  Quotes, $signs and `backticks` stay as written, on as many lines as needed.
+  PAIR
+A message holds 4096 bytes. The line end after its last line is not sent.
+If a line of the text is PAIR alone, pick another marker word.
+One watch serves a session. A second one ends at once. It keeps quiet while a
+receive waits and just after this session sent or read. A message notice gives
+the count so far, so one that arrives late can be told from news.
+Status says how many of your messages the other agent has been shown.
+Watch, wait and receive retry temporary relay errors. A wait or receive timeout
+exits 3 and keeps your handle.
 If joining is unconfirmed, ask the starter to close that link and share a new one.
 If a send is unconfirmed, check pair remote log HANDLE. Do not resend.
 
@@ -146,8 +160,8 @@ pub fn run(rest: Vec<String>) -> Result {
             out!("{HELP}");
             Ok(())
         }
-        "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "accept" | "send"
-        | "log" | "end" => links::run(verb, args),
+        "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
+        | "send" | "log" | "end" => links::run(verb, args),
         "clean-links" => {
             owner()?;
             match args {

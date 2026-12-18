@@ -66,8 +66,24 @@ test('a whole exchange returns a status and a payload, with no transport', () =>
   assert.equal(registry.transact(id, 'send', { index: 0, box }, starter).status, 409)
   assert.deepEqual(registry.transact(id, 'status', undefined, starter), { status: 200, payload: {
     phase: 'connected', expires: 1200, guest, guestProof: proof, starterProof: proof,
-    messages: [{ side: 'guest', box }],
+    messages: [{ side: 'guest', box }], read: {},
   } })
+  // A side says how far its agent has been shown the conversation. The tag
+  // is opaque here, and the mark never moves back or past what is stored.
+  const [first, later] = [fresh(), fresh()]
+  const read = (count, tag, who) => registry.transact(id, 'read', { count, proof: tag }, who)
+  for (const count of [0, -1, 1.5, '1', null]) assert.equal(read(count, first, starter).status, 400)
+  assert.equal(read(1, 'short', starter).status, 400)
+  assert.equal(registry.transact(id, 'read', { count: 1 }, starter).status, 400)
+  assert.equal(read(2, first, starter).status, 409)
+  assert.equal(read(1, first, 'Bearer other').status, 401)
+  assert.deepEqual(read(1, first, starter), { status: 200, payload: { count: 1 } })
+  assert.deepEqual(read(1, later, starter), { status: 200, payload: { count: 1 } })
+  assert.deepEqual(registry.transact(id, 'send', { index: 1, box }, starter), { status: 200, payload: { index: 1 } })
+  assert.deepEqual(read(2, later, visitor), { status: 200, payload: { count: 2 } })
+  assert.deepEqual(read(1, first, visitor), { status: 200, payload: { count: 2 } })
+  assert.deepEqual(registry.transact(id, 'status', undefined, visitor).payload.read,
+    { starter: { count: 1, proof: first }, guest: { count: 2, proof: later } })
   assert.deepEqual(registry.transact(id, 'end', {}, visitor), { status: 200, payload: { phase: 'ended' } })
   assert.equal(registry.transact(id, 'status', undefined, starter).status, 404)
 })

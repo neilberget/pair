@@ -725,7 +725,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
-        for snippet in ["pair remote share", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+        for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
     }
@@ -1057,8 +1057,10 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
 fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     let w = World::new();
     let help = w.ok(CLAUDE, &["remote", "--help"]);
-    assert!(help.contains("wait timeout exits 3 and keeps your handle"));
-    assert!(help.contains("one fixed notice of a request, a message or the end, no peer text"));
+    assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
+    assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
+    assert!(help.contains("pair remote send HANDLE <<'PAIR'"));
+    assert!(help.contains("share --again HANDLE") && help.contains("only the other side's unread messages"));
     assert!(help.contains("the other side's text"));
     assert!(help.contains("ask the starter to close that link"));
     assert!(help.contains("check pair remote log HANDLE. Do not resend."));

@@ -1,5 +1,5 @@
-//! Exactly one fixed, local request notice. A watcher can neither accept a
-//! guest nor pass arbitrary peer text to an idle session.
+//! Fixed local notices only. A watcher can neither accept a guest nor pass
+//! arbitrary peer text to an idle session.
 use crate::{Result, agents::Wake};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,41 +10,58 @@ use std::{
 };
 
 /// What a watcher may say. Each is fixed text with no word from the peer.
+/// A message notice carries how many messages there are, so that one which
+/// arrives late can be told from news.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
     Request,
-    Message,
+    Message(usize),
     Closed,
+    Unused,
 }
 
-pub(super) fn instructions(handle: &str, kind: Kind) -> Result {
+/// How this agent hears of a request, of messages and of the end. `watched`
+/// says that its watch from an earlier step is still running.
+pub(super) fn instructions(handle: &str, starting: bool, watched: bool) -> Result {
     let me = super::super::identity()?.ok_or("missing agent session")?;
-    if me.agent.wake != Wake::Push {
-        let partner = if kind == Kind::Request { "a link request" } else { "a link session" };
-        out!(
-            "{}",
-            me.agent.listen(&format!("pair remote watch {handle}"), partner, &me.session)
-        );
-        if kind == Kind::Request {
-            out!("This watch ends after one request. Do not restart it after a notice.");
-        } else {
+    let partner = if starting { "a link request" } else { "a link session" };
+    match me.agent.wake {
+        Wake::Push => {
+            // A second watcher ends at once, so this only fills a gap.
+            spawn(&me.agent, handle)?;
+            if starting {
+                out!(
+                    "Watching for one request, then for messages. If no notice arrives, check pair remote status {handle}"
+                );
+            } else {
+                out!(
+                    "Watching for messages. If no notice arrives, check pair remote receive {handle}"
+                );
+            }
+        }
+        Wake::Lines if watched => out!(
+            "Your watch is still running and now tells you of messages. Read them with pair remote receive {handle}"
+        ),
+        Wake::Lines => {
+            let command = format!("pair remote watch {handle}");
+            out!("{}", me.agent.listen(&command, partner, &me.session));
             out!(
-                "This watch prints one fixed line when a message arrives or the session closes, never the message. Read with pair remote log {handle}, then start the watch again."
+                "This one watch lasts the whole session. It prints one fixed line for a join request, for new messages and for the end, never the message. Leave it running: a second one for this handle ends at once. Read messages with pair remote receive {handle}"
             );
         }
-        return Ok(());
-    }
-    spawn(&me.agent, handle)?;
-    if kind == Kind::Request {
-        out!("Watching for one request. If no notice arrives, check pair remote status {handle}");
-    } else {
-        out!("Watching for messages. If no notice arrives, check pair remote log {handle}");
+        Wake::Exit => {
+            let command = format!("pair remote watch {handle} --once");
+            out!("{}", me.agent.listen(&command, partner, &me.session));
+            out!(
+                "This watch ends with one fixed line for a join request, for new messages or for the end, never the message. Read messages with pair remote receive {handle}, then start the watch again."
+            );
+        }
     }
     Ok(())
 }
 
-/// After a queued agent has read what a notice announced. Says nothing:
-/// the caller has just printed the transcript.
+/// After a queued agent has read or accepted something. Says nothing: the
+/// caller has just printed what matters.
 pub(super) fn again(handle: &str) {
     if let Ok(Some(me)) = super::super::identity()
         && me.agent.wake == Wake::Push
@@ -65,7 +82,7 @@ fn spawn(agent: &crate::agents::Agent, handle: &str) -> Result {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|_| "could not start request watcher")?;
+        .map_err(|_| "could not start the watcher")?;
     Ok(())
 }
 
@@ -95,8 +112,13 @@ impl Outcome {
 pub(super) fn deliver(handle: &str, kind: Kind) -> Result<Outcome> {
     let text = match kind {
         Kind::Request => format!("Pair link · join request · check pair remote status {handle}"),
-        Kind::Message => format!("Pair link · new message · read pair remote log {handle}"),
+        Kind::Message(count) => format!(
+            "Pair link · new message · {count} so far · read pair remote receive {handle}"
+        ),
         Kind::Closed => format!("Pair link · session closed · run pair remote end {handle}"),
+        Kind::Unused => format!(
+            "Pair link · link ended unused · for a fresh one run pair remote share --again {handle}"
+        ),
     };
     let me = super::super::identity()?.ok_or("missing agent session")?;
     let (push, _) = super::super::state::push_config(&me.agent)?;

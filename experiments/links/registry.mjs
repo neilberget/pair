@@ -6,7 +6,7 @@ import { Buffer } from 'node:buffer'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 
 const MAX_LINKS = 128 // Includes recently retired IDs.
-const ACTIONS = new Set(['invite', 'join', 'status', 'end', 'accept', 'send'])
+const ACTIONS = new Set(['invite', 'join', 'status', 'end', 'accept', 'send', 'read'])
 const digest = value => createHash('sha256').update(value).digest()
 const issue = () => randomBytes(32).toString('base64url')
 // Kept as hex text, so a stored link survives a JSON round trip.
@@ -120,8 +120,8 @@ export function createRegistry({
     const isGuest = matches(link.guestAuth, offered)
     if (!starter && !isGuest) return denied()
     if (action === 'status') {
-      const { phase, expires, guest, guestProof, starterProof, messages } = link
-      return reply(200, { phase, expires, guest, guestProof, starterProof, messages })
+      const { phase, expires, guest, guestProof, starterProof, messages, read = {} } = link
+      return reply(200, { phase, expires, guest, guestProof, starterProof, messages, read })
     }
     if (action === 'end') {
       if (!fields(body)) return invalid()
@@ -138,6 +138,19 @@ export function createRegistry({
     }
 
     if (link.phase !== 'connected') return fail(409, 'Waiting for acceptance')
+    if (action === 'read') {
+      // How far one side's agent has been shown the conversation, with a tag
+      // only the other side can check. It only moves forward, and a repeat
+      // or a late arrival changes nothing.
+      if (!fields(body, 'count', 'proof') || !Number.isSafeInteger(body.count) || body.count < 1 ||
+          !key(body.proof)) return invalid()
+      if (body.count > link.messages.length) return fail(409, 'Message index changed')
+      const side = starter ? 'starter' : 'guest'
+      const held = link.read?.[side]
+      if (held?.count >= body.count) return reply(200, { count: held.count })
+      links.set(id, { ...link, read: { ...link.read, [side]: { count: body.count, proof: body.proof } } })
+      return reply(200, { count: body.count })
+    }
     if (!fields(body, 'index', 'box') || !Number.isSafeInteger(body.index) ||
         typeof body.box !== 'string' || body.box.length < 32 || body.box.length > 6000 ||
         Buffer.from(body.box, 'base64url').toString('base64url') !== body.box) return invalid()

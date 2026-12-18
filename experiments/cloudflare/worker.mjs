@@ -79,7 +79,7 @@ async function readBody(request) {
 // The room object keeps the registry's own bearer checks behind this one.
 async function v2(request, env, url) {
   if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return refuse(403)
-  const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end))?)$/.exec(url.pathname)
+  const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end|read))?)$/.exec(url.pathname)
   if (!route || (!route[1] && !key(route[2]))) return refuse(404)
   let id = route[2]
   const action = route[1] ?? route[3] ?? 'status'

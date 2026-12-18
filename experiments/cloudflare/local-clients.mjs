@@ -52,6 +52,6 @@ await withLocalRelay(
   intercept,
 )
 if (lostReads !== 3) throw new Error('Expected interrupted watch, wait and receipt reads')
-if (sends !== 4) throw new Error('Expected one send attempt per message across two rounds')
+if (sends !== 7) throw new Error('Expected one send attempt per message across three rounds')
 if (!droppedJoin || joinAttempts !== 1) throw new Error('Expected one join attempt on the withdrawn link')
-console.log('PASS · local workerd · watch and wait recovered, no repeated sends or joins, orphaned request withdrawn · ' + calls + ' requests')
+console.log('PASS · local workerd · watch and wait recovered, one watch for a session, receipts, an unused link replaced, no repeated sends or joins, orphaned request withdrawn · ' + calls + ' requests')

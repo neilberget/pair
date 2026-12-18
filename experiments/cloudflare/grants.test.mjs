@@ -174,8 +174,16 @@ test('two clients complete an exchange with a creation grant and a one-room link
   assert.deepEqual((await ok(v2(id, token))).messages, [
     { side: 'starter', box: boxes[0] }, { side: 'guest', box: boxes[1] },
   ])
+  // Each side marks how far its agent was shown the conversation, for the other to see.
+  const tag = key()
+  assert.deepEqual((await ok(v2(id, guest))).read, {})
+  await refused(v2(id + '/read', guest, { count: 3, proof: tag }), 409)
+  await refused(v2(id + '/read', grant, { count: 1, proof: tag }), 401)
+  assert.deepEqual(await ok(v2(id + '/read', guest, { count: 1, proof: tag })), { count: 1 })
+  assert.deepEqual((await ok(v2(id, token))).read, { guest: { count: 1, proof: tag } })
   assert.deepEqual(await ok(v2(id + '/end', guest, {})), { phase: 'ended' })
   for (const side of [token, guest]) await refused(v2(id, side), 404)
+  await refused(v2(id + '/read', guest, { count: 1, proof: tag }), 404)
 })
 
 test('only a current creation grant for this pilot can create a room', async () => {

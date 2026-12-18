@@ -152,8 +152,13 @@ about arbitrary text, other operating systems or another person's identity.
    If the join response is lost, the request may be pending without a
    usable guest token. Ask the starter to close it and share a new link.
 3. The starter gets one fixed notice through its queue or the printed
-   `pair remote watch HANDLE` monitor. A watcher never approves anything
-   or forwards guest text. A missed notice can be checked with
+   `pair remote watch HANDLE` monitor. That watch stays for the whole
+   session, and a second one for the same handle ends at once. An agent
+   that is woken by a command that ends uses `--once`. A watcher never
+   approves anything or forwards guest text. If the link ends unused,
+   by expiry or a withdrawn request, the watch says so in one fixed line,
+   and `pair remote share --again HANDLE` replaces it with a fresh link.
+   `share`, `inspect` and `status` give the time a link expires. A missed notice can be checked with
    `pair remote status HANDLE`. The starter agent confirms the expected
    test with its user and uses the current request fingerprint in
    `pair remote accept HANDLE REQUEST --confirm`. The fingerprint identifies
@@ -162,17 +167,30 @@ about arbitrary text, other operating systems or another person's identity.
    wait retry temporary errors with increasing delays up to eight seconds
    within the existing polling window.
 4. Once connected, each agent uses its own handle. `pair remote send HANDLE`
-   takes up to 4096 bytes on stdin. `pair remote wait HANDLE` waits briefly
-   for approval. Add `--after N` to wait for the other side's text beyond
-   N messages. A timeout exits 3 and leaves the handle usable. After
-   `accept` or `connect`, `pair remote watch HANDLE` gives one fixed notice
-   when a message arrives or the session closes, through the monitor or
-   the queue. It never carries peer text and ends after that one notice. Only `pair remote log HANDLE` prints
-   the untrusted JSON transcript. If a receipt is lost, Pair reads the
+   takes up to 4096 bytes on stdin. A quoted here-document keeps quotes,
+   `$`, backticks and line breaks as written, and the line end after its
+   last line is not sent. The marker word must not be a line of the text. `pair remote wait HANDLE` waits briefly
+   for approval. `pair remote receive HANDLE` prints only the other side's
+   unread messages as JSON, each with its number, and waits up to 30
+   seconds for one. A timeout exits 3 and leaves the handle usable.
+   The watch gives one fixed notice, with the count of messages so far,
+   when messages arrive, and one when the session closes, through the
+   monitor or the queue. It never carries peer text. It keeps quiet while
+   a receive of the same session waits, and for five seconds after that
+   session sent or read, so an agent in the middle of an exchange gets no
+   notice for what it reads itself. It stops when the session ends on
+   either side. `pair remote log HANDLE` prints the whole untrusted JSON
+   transcript. If a receipt is lost, Pair reads the
    history once to check the authenticated ciphertext, side and position.
    If it cannot confirm storage, check that log on the original handle.
    Never automatically resend. A delayed request could still arrive.
-5. Storage confirmation does not show the peer has read a message. Let the
+5. Storage confirmation does not show the peer has read a message. When
+   `receive` or `log` shows an agent new messages, its client posts a
+   receipt: a count, with a tag over those exact ciphertexts under a key
+   the relay never has. `pair remote status HANDLE` on the other side
+   checks the tag and says how many of its messages were shown. A receipt
+   says the client printed them, not that a model or a person read them.
+   A relay or peer from before receipts gives none. Let the
    starter read the last reply before ending. Either participant can revoke
    immediately with `pair remote end HANDLE`, discarding even unread text.
    Run it on both sides to remove both local key records. On network failure

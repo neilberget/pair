@@ -57,7 +57,13 @@ async function trial(pair, scenario, outcome, count, model) {
   else if (outcome === 'timeout') await assert.rejects(run, { name: 'TimeoutError' })
   else assert.equal(await run, outcome)
   if (count === 0) assert.equal(calls, 0)
-  else assert.deepEqual(writes, ['invite', 'join', 'accept', ...Array(count).fill('send'), 'end', 'end'])
+  else {
+    // A side that was shown a message leaves a receipt. It is never a second send.
+    assert.deepEqual(writes.filter(write => write !== 'read'),
+      ['invite', 'join', 'accept', ...Array(count).fill('send'), 'end', 'end'])
+    const receipts = writes.length - count - 5
+    assert.ok(receipts >= 1 && receipts <= count)
+  }
 }
 
 try {

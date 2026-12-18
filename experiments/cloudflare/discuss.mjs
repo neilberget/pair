@@ -57,7 +57,7 @@ async function exchange(pair, env, origin, pinned, prompt, reply) {
     check((await run(guest, ['inspect'], link)).includes('checked offline'))
     step = 'checking both synthetic decisions'
     b = handle(await run(guest, ['connect', '--confirm'], link))
-    check(b && (await run(starter, ['watch', a])).trim() ===
+    check(b && (await run(starter, ['watch', a, '--once'])).trim() ===
       'Pair link · join request · check pair remote status ' + a)
     const pending = await run(starter, ['status', a])
     const request = pending.match(/\bRequest ([0-9a-f]{16})\b/)?.[1]

@@ -1,5 +1,6 @@
 //! Private synthetic link pilot. Never route remote text into a local pair,
-//! queue, shell or permission prompt. Only an explicit log prints peer text.
+//! queue, shell or permission prompt. Only an explicit log or receive prints
+//! peer text.
 mod api;
 mod crypto;
 mod local;
@@ -13,6 +14,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    ffi::CStr,
     io::{self, BufRead, IsTerminal, Read},
     thread::sleep,
     time::{Duration, Instant},
@@ -23,12 +25,17 @@ const STARTER: &str = "starter";
 const ALIAS: &str = "Guest";
 const INVALID: &str = "invalid or changed Pair link. Stop and request a fresh invitation";
 const CONSENT: &str = "ask your own user first. Access requires an explicit --confirm";
-const EXPIRED: &str = "link appears expired. Check your device clock and ask for a fresh link";
+const NO_PROFILE: &str = "this computer can join a remote session but not start one. Starting needs a starter profile from whoever runs the relay, saved as ~/.config/pair/links.json";
 const CLOCK: &str = "link time differs from the relay. Check your device clock before trying again";
 const USAGE: &str = "invalid link command. See pair remote --help";
 const LIMIT: usize = 40;
-// What `wait` exits with when nothing came in time. 1 is an error and 2 bad usage.
+// What `wait` and `receive` exit with when nothing came in time. 1 is an error
+// and 2 bad usage.
 const TIMED_OUT: i32 = 3;
+// How long after this session's own send or read a watcher keeps quiet. An
+// agent in the middle of an exchange reads for itself, and a notice then
+// would only arrive after the fact.
+const QUIET: u64 = 5000;
 
 fn check(ok: bool) -> Result {
     ok.then_some(()).ok_or_else(|| INVALID.into())
@@ -55,6 +62,49 @@ pub(super) fn clean(remove: bool) -> Result {
     Ok(())
 }
 
+// The time of day on this computer, for a person to read.
+fn clock(ms: u64) -> String {
+    // The width of the C type differs between systems, so it is not named.
+    let seconds = (ms / 1000) as _;
+    // SAFETY: an all-zero tm is a valid value for localtime_r to fill in.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the length of the call.
+    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+        return format!("{:02}:{:02} UTC", ms / 3_600_000 % 24, ms / 60_000 % 60);
+    }
+    let zone = if tm.tm_zone.is_null() {
+        ""
+    } else {
+        // SAFETY: localtime_r set a NUL-terminated name that outlives this call.
+        unsafe { CStr::from_ptr(tm.tm_zone) }.to_str().unwrap_or("")
+    };
+    format!("{:02}:{:02} {zone}", tm.tm_hour, tm.tm_min).trim_end().to_owned()
+}
+
+fn minutes(ms: u64) -> String {
+    match (ms + 30_000) / 60_000 {
+        0 => "under a minute".into(),
+        1 => "1 minute".into(),
+        n if n < 120 => format!("{n} minutes"),
+        n if n < 2880 => format!("{} hours", n / 60),
+        n => format!("{} days", n / 1440),
+    }
+}
+
+fn expired(at: u64) -> String {
+    let ago = now().saturating_sub(at);
+    // A time of day says nothing about another day.
+    let when = if ago < 12 * 3_600_000 {
+        format!("at {}, ", clock(at))
+    } else {
+        String::new()
+    };
+    format!(
+        "this link expired {when}{} ago. Ask the sender for a fresh one. If that seems wrong, check your device clock",
+        minutes(ago)
+    )
+}
+
 fn fingerprint(value: &str) -> String {
     digest(&SHA256, value.as_bytes()).as_ref()[..8]
         .iter()
@@ -62,18 +112,45 @@ fn fingerprint(value: &str) -> String {
         .collect()
 }
 
-fn input(limit: usize) -> Result<String> {
+fn stdin(most: usize) -> Result<String> {
     let mut text = String::new();
     let stdin = io::stdin();
-    let mut stream = stdin.lock().take(limit as u64 + 1);
+    let mut stream = stdin.lock().take(most as u64 + 1);
     if stdin.is_terminal() {
         stream.read_line(&mut text)
     } else {
         stream.read_to_string(&mut text)
     }
     .map_err(|_| "expected UTF-8 text on standard input")?;
+    Ok(text)
+}
+
+fn input(limit: usize) -> Result<String> {
+    let text = stdin(limit)?;
     if text.len() > limit || text.trim().is_empty() {
         return Err(format!("provide 1 to {limit} bytes on standard input"));
+    }
+    Ok(text)
+}
+
+// What stands between the markers of a here-document is the message. The
+// line end the shell adds after it is not.
+fn message() -> Result<String> {
+    const MOST: usize = 4096;
+    let mut text = stdin(MOST + 2)?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.len() > MOST {
+        return Err(format!(
+            "over {MOST} bytes on standard input. Send long text in several messages"
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err(format!("provide 1 to {MOST} bytes on standard input"));
     }
     Ok(text)
 }
@@ -142,6 +219,16 @@ struct Session {
     shown: usize,
     #[serde(default)]
     told: usize,
+    // How far the other side's agent has been shown the conversation, by its
+    // own tag over these exact messages. Never taken from the relay's word.
+    #[serde(default)]
+    read: usize,
+    // Until when a receive of this session is waiting, and when this session
+    // last sent or read. A watcher keeps quiet for both.
+    #[serde(default)]
+    waiting: u64,
+    #[serde(default)]
+    active: u64,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +265,18 @@ struct Envelope {
 }
 
 #[derive(Deserialize)]
+struct Receipt {
+    count: usize,
+    proof: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Receipts {
+    starter: Option<Receipt>,
+    guest: Option<Receipt>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
     phase: String,
@@ -186,6 +285,9 @@ struct Status {
     guest_proof: Option<String>,
     starter_proof: Option<String>,
     messages: Vec<Envelope>,
+    // Absent from a relay that keeps no receipts.
+    #[serde(default)]
+    read: Receipts,
 }
 
 fn identity() -> Result<(String, String)> {
@@ -200,8 +302,9 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
     let api = Api::new(profile.origin);
     let (side, path, token, body, approved) = if let Some(url) = link.as_deref() {
         let (id, grant) = invitation(&api.origin, url)?;
-        if deadline(grant)? <= now() {
-            return Err(EXPIRED.into());
+        let until = deadline(grant)?;
+        if until <= now() {
+            return Err(expired(until));
         }
         let channel = Channel::new(url, GUEST, &secret, id, &public, ALIAS)?;
         let guest = Guest {
@@ -216,10 +319,7 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             Some(guest),
         )
     } else {
-        let credential = profile
-            .creator
-            .as_deref()
-            .ok_or("this computer can join a remote session but not start one. Starting needs a starter profile from whoever runs the relay, saved as ~/.config/pair/links.json")?;
+        let credential = profile.creator.as_deref().ok_or(NO_PROFILE)?;
         creator(credential)?;
         (
             STARTER,
@@ -249,6 +349,7 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
         let url = issued
             .url(&api.origin, &public, link.as_deref())
             .inspect_err(|_| withdraw(&issued.token))?;
+        let expires = issued.expires;
         let s = Session {
             owner,
             url,
@@ -261,19 +362,26 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             notice: None,
             shown: 0,
             told: 0,
+            read: 0,
+            waiting: 0,
+            active: 0,
         };
         file.save(&s).inspect_err(|_| withdraw(&s.token))?;
-        Ok(s)
+        Ok((s, expires))
     })();
     match result {
         Err(e) => {
             file.remove()?;
             Err(e)
         }
-        Ok(s) => {
+        Ok((s, expires)) => {
             drop(file);
+            let left = minutes(expires.saturating_sub(now()));
             if side == STARTER {
-                out!("Shared {handle} · one request · expires in about 10 minutes");
+                out!(
+                    "Shared {handle} · one request · expires at {}, in {left}",
+                    clock(expires)
+                );
                 out!(
                     "Give your user this whole line to send to their partner, who pastes it into their own coding agent:"
                 );
@@ -281,14 +389,20 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
                     "I would like to join a remote pair session. Please read the instructions at {} and follow them.",
                     s.url
                 );
-                if notice::instructions(&handle, notice::Kind::Request).is_err() {
+                out!(
+                    "If it runs out unused, pair remote share --again {handle} replaces it with a fresh link."
+                );
+                if notice::instructions(&handle, true, false).is_err() {
                     out!("No background notice available. Check pair remote status {handle}");
                 }
             } else {
                 out!("pending · {handle} · waiting for starter approval. Do not join again.");
-                out!("Check with pair remote wait {handle}");
-                if notice::instructions(&handle, notice::Kind::Message).is_err() {
-                    out!("No background notice available. Use pair remote wait {handle} --after N");
+                out!(
+                    "The starter has until {}, {left} from now, to approve. Check with pair remote wait {handle}",
+                    clock(expires)
+                );
+                if notice::instructions(&handle, false, false).is_err() {
+                    out!("No background notice available. Use pair remote receive {handle}");
                 }
             }
             Ok(())
@@ -357,6 +471,20 @@ impl Session {
                     }
                     verified.log.push(json!({"side":entry.side,"text":text}));
                 }
+                // A tag that does not check out counts for nothing, and so
+                // does a relay that now offers an older one.
+                let (other, receipt) = if self.side == STARTER {
+                    (GUEST, &state.read.guest)
+                } else {
+                    (STARTER, &state.read.starter)
+                };
+                if let Some(receipt) = receipt
+                    && receipt.count > self.read
+                    && let Some(shown) = self.seen.get(..receipt.count)
+                    && pipe.verify_receipt(other, shown, &receipt.proof).is_ok()
+                {
+                    self.read = receipt.count;
+                }
                 verified.pipe = Some(pipe);
             }
             _ => return Err(INVALID.into()),
@@ -373,50 +501,212 @@ fn box_hash(data: &str) -> String {
 enum Action<'a> {
     Status,
     Wait(Option<usize>),
-    Watch,
+    Receive,
     Accept(&'a str),
     Send(String),
     Log,
     End,
+    Again,
+}
+
+// One session's record, held only for one step of one command.
+struct Held {
+    file: Record,
+    s: Session,
+    id: String,
+}
+
+fn held(handle: &str, owner: &(String, String), origin: &str) -> Result<Held> {
+    let file = Record::open(handle)?;
+    let s: Session = file.read()?;
+    if s.owner != *owner {
+        return Err("this link belongs to another agent session".into());
+    }
+    check(api::participant(&s.token) && matches!(s.side.as_str(), STARTER | GUEST))?;
+    let (id, _) = invitation(origin, &s.url)?;
+    let id = id.to_owned();
+    let own_key = if s.side == STARTER {
+        &id
+    } else {
+        &s.approved.as_ref().ok_or(INVALID)?.key
+    };
+    check(handle == format!("l{}", fingerprint(own_key)))?;
+    Ok(Held { file, s, id })
+}
+
+// Whose messages a side waits for.
+fn theirs(side: &str) -> impl Fn(&Value) -> bool {
+    move |m| m["side"] != side
+}
+
+fn receipts(s: &Session, log: &[Value]) -> Option<String> {
+    let mine = |m: &&Value| m["side"] == s.side.as_str();
+    let sent = log.iter().filter(mine).count();
+    let shown = log.iter().take(s.read).filter(mine).count();
+    match (sent, shown) {
+        (0, _) => None,
+        (_, 0) => Some(
+            "No receipt yet: the other agent has not been shown what you sent, or runs an older Pair".into(),
+        ),
+        (1, _) => Some("The other agent has been shown your message".into()),
+        _ if shown == sent => Some(format!("The other agent has been shown all {sent} of your messages")),
+        _ => Some(format!("The other agent has been shown {shown} of your {sent} messages")),
+    }
+}
+
+// Tell the other side how far this agent has been shown the conversation.
+// A receipt is a courtesy: nothing here waits on it or fails without it.
+fn acknowledge(api: &Api, id: &str, token: &str, pipe: Option<&Channel>, seen: &[String]) {
+    if let Some(Ok(proof)) = pipe.map(|pipe| pipe.receipt(seen)) {
+        let body = json!({"count":seen.len(), "proof":proof});
+        let _ = api.call::<Value>(&format!("{id}/read"), token, Some(body));
+    }
+}
+
+/// One watcher for a whole session: the join request, each batch of new
+/// messages and the end, as fixed lines. With `once` it ends after the first
+/// of them, for an agent that is woken by a command that ends.
+fn watch(handle: &str, once: bool) -> Result {
+    let owner = identity()?;
+    let api = Api::new(api::profile()?.origin);
+    let Some(_only) = held(handle, &owner, &api.origin)?.file.watcher()? else {
+        // Not on standard output: for some agents every line there is news.
+        eprintln!("pair: already watching {handle}. That watch keeps running");
+        return Ok(());
+    };
+    let started = Instant::now();
+    let mut backoff = Duration::from_secs(1);
+    let mut retries = [1, 2, 4].into_iter();
+    loop {
+        // Ended from this side. The keys are gone and nothing is left to tell.
+        let Ok(Held { file, mut s, id }) = held(handle, &owner, &api.origin) else {
+            return Ok(());
+        };
+        // A starter without a decision watches for the one request. After
+        // that, and for a guest, a watcher speaks of new peer messages.
+        let messages = s.side == GUEST || s.approved.is_some();
+        if once && !messages && s.notified {
+            return Ok(());
+        }
+        // An invitation lasts ten minutes and a session fifteen more.
+        let until = started + Duration::from_secs(if once && !messages { 600 } else { 1560 });
+        // A temporary failure should not silently end the only watcher.
+        // Back off with the local record unlocked.
+        let state: Status = match api.call(&id, &s.token, None) {
+            Err(RelayError::Unavailable | RelayError::Busy) if Instant::now() + backoff < until => {
+                drop(file);
+                sleep(backoff);
+                backoff = (2 * backoff).min(Duration::from_secs(8));
+                continue;
+            }
+            Err(RelayError::Closed) => {
+                drop(file);
+                // Fixed text and no retry: it is over either way. A link
+                // that never became a session can be replaced.
+                let unused = s.side == STARTER && s.approved.is_none();
+                let kind = if unused { notice::Kind::Unused } else { notice::Kind::Closed };
+                notice::deliver(handle, kind)?;
+                return Ok(());
+            }
+            result => result?,
+        };
+        backoff = Duration::from_secs(1);
+        let before = (s.seen.len(), s.read);
+        let verified = s.verify(&id, &state)?;
+        let count = verified.log.len();
+        if before != (s.seen.len(), s.read) {
+            file.save(&s)?;
+        }
+        let from = s.shown.max(s.told);
+        let fresh = verified.log.iter().skip(from).any(theirs(&s.side));
+        let busy = now() < s.waiting.max(s.active + QUIET);
+        if messages && fresh && !busy {
+            // Claim before delivery, as for a request: a slow or uncertain
+            // queue must never lead to this notice being repeated.
+            let before = s.told;
+            s.told = count;
+            file.save(&s)?;
+            drop(file);
+            if notice::deliver(handle, notice::Kind::Message(count)).is_err() {
+                // No child was started. Let a later watcher announce it.
+                let file = Record::open(handle)?;
+                let mut current: Session = file.read()?;
+                check(current.owner == owner && current.token == s.token)?;
+                current.told = before;
+                file.save(&current)?;
+                return Err(format!("notice not started. Check pair remote receive {handle}"));
+            }
+            if once {
+                return Ok(());
+            }
+        } else if !messages && !s.notified && verified.request.is_some() {
+            // Claim before delivery. A slow or uncertain local queue
+            // must never lead a second watcher to retry this request.
+            s.notified = true;
+            s.notice = Some(notice::Outcome::Unconfirmed);
+            file.save(&s)?;
+            drop(file);
+            let outcome = notice::deliver(handle, notice::Kind::Request);
+            // Never overwrite an approval or message received during
+            // the handoff. Reopen and update only this same session.
+            let file = Record::open(handle)?;
+            let mut current: Session = file.read()?;
+            check(current.owner == owner && current.token == s.token)?;
+            match outcome {
+                Ok(result) => {
+                    current.notice = Some(result);
+                    file.save(&current)?;
+                    if matches!(result, notice::Outcome::Unconfirmed) {
+                        return Err(result.description().into());
+                    }
+                    if once {
+                        return Ok(());
+                    }
+                }
+                Err(_) => {
+                    // No child was started, so another attempt is safe.
+                    current.notified = false;
+                    let retry = retries
+                        .next()
+                        .map(Duration::from_secs)
+                        .filter(|delay| Instant::now() + *delay < until);
+                    if let Some(delay) = retry {
+                        current.notice = Some(notice::Outcome::Retrying);
+                        file.save(&current)?;
+                        drop(file);
+                        sleep(delay);
+                        continue;
+                    }
+                    current.notice = Some(notice::Outcome::Failed);
+                    file.save(&current)?;
+                    return Err(format!(
+                        "notice not started. Check pair remote status {handle}"
+                    ));
+                }
+            }
+        } else {
+            drop(file);
+        }
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        sleep(Duration::from_secs(2));
+    }
 }
 
 fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
     let api = Api::new(api::profile()?.origin);
-    let watching = matches!(action, Action::Watch);
-    let started = Instant::now();
+    let until = Instant::now() + Duration::from_secs(30);
     let mut backoff = Duration::from_secs(1);
-    let mut retries = [1, 2, 4].into_iter();
-    let mut timed_out = false;
     loop {
-        let file = Record::open(handle)?;
-        let mut s: Session = file.read()?;
-        if s.owner != owner {
-            return Err("this link belongs to another agent session".into());
-        }
-        check(api::participant(&s.token) && matches!(s.side.as_str(), STARTER | GUEST))?;
-        let (id, _) = invitation(&api.origin, &s.url)?;
-        let id = id.to_owned();
-        let own_key = if s.side == STARTER {
-            &id
-        } else {
-            &s.approved.as_ref().ok_or(INVALID)?.key
-        };
-        check(handle == format!("l{}", fingerprint(own_key)))?;
-        // A starter without a decision watches for the one request. After
-        // that, and for a guest, a watcher speaks of new peer messages.
-        let messages = watching && (s.side == GUEST || s.approved.is_some());
-        if watching && !messages && s.notified {
-            return Ok(());
-        }
-        // An invitation lasts ten minutes and a session fifteen more.
-        let until = started
-            + Duration::from_secs(match (watching, messages) {
-                (false, _) => 30,
-                (true, false) => 600,
-                (true, true) => 1560,
-            });
-        if matches!(action, Action::End) {
+        let Held { file, mut s, id } = held(handle, &owner, &api.origin)?;
+        if matches!(action, Action::End | Action::Again) {
+            if matches!(action, Action::Again) && (s.side != STARTER || s.approved.is_some()) {
+                return Err(format!(
+                    "only a starter's link without an accepted session can be shared again. Use pair remote end {handle}, then pair remote share"
+                ));
+            }
             let closed = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
             match closed {
                 Ok(reply) => check(reply["phase"] == "ended")?,
@@ -427,142 +717,107 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 Err(e) => return Err(e.into()),
             }
             file.remove()?;
-            out!("ended · local keys removed");
+            if matches!(action, Action::End) {
+                out!("ended · local keys removed");
+            }
             return Ok(());
         }
 
-        // A temporary failure should not silently end the only watcher.
-        // Back off only for polling reads, with the local record unlocked.
+        let waits = matches!(action, Action::Wait(_) | Action::Receive);
         let state: Status = match api.call(&id, &s.token, None) {
             Err(RelayError::Unavailable | RelayError::Busy)
-                if matches!(action, Action::Watch | Action::Wait(_))
-                    && Instant::now() + backoff < until =>
+                if waits && Instant::now() + backoff < until =>
             {
                 drop(file);
                 sleep(backoff);
                 backoff = (2 * backoff).min(Duration::from_secs(8));
                 continue;
             }
-            Err(RelayError::Closed) if messages => {
-                drop(file);
-                // Fixed text and no retry: the session is over either way.
-                notice::deliver(handle, notice::Kind::Closed)?;
-                return Ok(());
-            }
             result => result?,
         };
         backoff = Duration::from_secs(1);
-        let before = s.seen.len();
+        let before = (s.seen.len(), s.read);
         let verified = s.verify(&id, &state)?;
         let count = verified.log.len();
-        if count != before {
-            file.save(&s)?;
-        }
-        if messages {
-            let from = s.shown.max(s.told);
-            let fresh = verified.log.iter().skip(from).any(|m| m["side"] != s.side.as_str());
-            if fresh {
-                // Claim before delivery, as for a request: a slow or uncertain
-                // queue must never lead another watcher to repeat this notice.
-                let before = s.told;
-                s.told = count;
-                file.save(&s)?;
-                drop(file);
-                if notice::deliver(handle, notice::Kind::Message).is_err() {
-                    // No child was started. Let a later watcher announce it.
-                    let file = Record::open(handle)?;
-                    let mut current: Session = file.read()?;
-                    check(current.owner == owner && current.token == s.token)?;
-                    current.told = before;
-                    file.save(&current)?;
-                    return Err(format!("notice not started. Check pair remote log {handle}"));
-                }
-                return Ok(());
-            }
-            if Instant::now() >= until {
-                return Ok(());
-            }
-            drop(file);
-            sleep(Duration::from_secs(2));
-            continue;
-        }
-        if watching {
-            if verified.request.is_some() {
-                // Claim before delivery. A slow or uncertain local queue
-                // must never lead a second watcher to retry this request.
-                s.notified = true;
-                s.notice = Some(notice::Outcome::Unconfirmed);
-                file.save(&s)?;
-                drop(file);
-                let outcome = notice::deliver(handle, notice::Kind::Request);
-                // Never overwrite an approval or message received during
-                // the handoff. Reopen and update only this same session.
-                let file = Record::open(handle)?;
-                let mut current: Session = file.read()?;
-                check(current.owner == owner && current.token == s.token)?;
-                match outcome {
-                    Ok(result) => {
-                        current.notice = Some(result);
-                        file.save(&current)?;
-                        if matches!(result, notice::Outcome::Unconfirmed) {
-                            return Err(result.description().into());
-                        }
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        // No child was started, so another attempt is safe.
-                        current.notified = false;
-                        let retry = retries
-                            .next()
-                            .map(Duration::from_secs)
-                            .filter(|delay| Instant::now() + *delay < until);
-                        if let Some(delay) = retry {
-                            current.notice = Some(notice::Outcome::Retrying);
-                            file.save(&current)?;
-                            drop(file);
-                            sleep(delay);
-                            continue;
-                        }
-                        current.notice = Some(notice::Outcome::Failed);
-                        file.save(&current)?;
-                        return Err(format!(
-                            "notice not started. Check pair remote status {handle}"
-                        ));
-                    }
-                }
-            }
-            if Instant::now() >= until {
-                return Ok(());
-            }
-            drop(file);
-            sleep(Duration::from_secs(2));
-            continue;
-        }
-        if let Action::Wait(after) = action {
-            // A message of our own after the N seen is not what we wait for.
-            let ready = match after {
-                Some(n) => verified.log.iter().skip(n).any(|m| m["side"] != s.side.as_str()),
-                None => verified.request.is_some() || state.phase == "connected",
+        let mut changed = before != (s.seen.len(), s.read);
+        let mut timed_out = false;
+        if waits {
+            let ready = match action {
+                // A message of our own after the N seen is not what we wait for.
+                Action::Wait(Some(n)) => verified.log.iter().skip(n).any(theirs(&s.side)),
+                Action::Wait(None) => verified.request.is_some() || state.phase == "connected",
+                _ => verified.log.iter().skip(s.shown).any(theirs(&s.side)),
             };
             if !ready && Instant::now() < until {
+                // While this session waits for text, the answer to its own
+                // command is the notice.
+                if !matches!(action, Action::Wait(None)) && s.waiting < now() {
+                    s.waiting = now() + 31_000;
+                    changed = true;
+                }
+                if changed {
+                    file.save(&s)?;
+                }
                 // Don't keep the session locked while the user decides.
                 drop(file);
                 sleep(Duration::from_secs(1));
                 continue;
             }
             timed_out = !ready;
-            if timed_out {
+            if s.waiting != 0 && !matches!(action, Action::Wait(None)) {
+                s.waiting = 0;
+                changed = true;
+            }
+            // A wait that found text is followed by a log.
+            if ready && matches!(action, Action::Wait(Some(_))) {
+                s.active = now();
+                changed = true;
+            }
+        }
+        if changed {
+            file.save(&s)?;
+        }
+        if timed_out {
+            if matches!(action, Action::Receive) {
+                out!(
+                    "Nothing new from the other side. Receive again, or end your turn and let the watch tell you."
+                );
+            } else {
                 out!("Wait timed out. Keep this handle and wait again.");
             }
         }
         match action {
-            Action::Status | Action::Wait(_) => {
+            Action::Receive if !timed_out => {
+                let unread: Vec<_> = verified
+                    .log
+                    .iter()
+                    .enumerate()
+                    .skip(s.shown)
+                    .filter(|(_, m)| theirs(&s.side)(m))
+                    .map(|(i, m)| json!({"n":i + 1, "side":m["side"], "text":m["text"]}))
+                    .collect();
+                s.shown = count;
+                s.waiting = 0;
+                s.active = now();
+                file.save(&s)?;
+                drop(file);
+                out!("{}", Value::Array(unread));
+                acknowledge(&api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
+                notice::again(handle);
+            }
+            Action::Status | Action::Wait(_) | Action::Receive => {
                 out!("{} · {handle} · {count} of {LIMIT} messages", state.phase);
                 let left = state.expires.saturating_sub(now()).div_ceil(1000);
-                if state.phase == "pending" {
-                    out!("About {left}s left to approve");
+                let at = clock(state.expires);
+                if state.phase == "open" {
+                    out!("About {left}s left for a request. The link expires at {at}");
+                } else if state.phase == "pending" {
+                    out!("About {left}s left to approve, until {at}");
                 } else if state.phase == "connected" {
-                    out!("About {left}s left in this session");
+                    out!("About {left}s left in this session, until {at}");
+                    if let Some(line) = receipts(&s, &verified.log) {
+                        out!("{line}");
+                    }
                 }
                 if let Some(request) = verified.request {
                     if let Some(outcome) = s.notice {
@@ -586,18 +841,21 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 let result: Value = api.call(&format!("{id}/accept"), &s.token, Some(body))?;
                 check(result["phase"] == "connected")?;
                 out!("connected · {handle}");
-                if notice::instructions(handle, notice::Kind::Message).is_err() {
-                    out!("No background notice available. Use pair remote wait {handle} --after N");
+                if notice::instructions(handle, false, file.watched()).is_err() {
+                    out!("No background notice available. Use pair remote receive {handle}");
                 }
             }
             Action::Log => {
-                // A notice was given for what is read now, so its watcher has
-                // ended. A queued agent cannot start the next one itself.
-                let announced = s.told > s.shown;
+                let news = verified.log.iter().skip(s.shown).any(theirs(&s.side));
                 s.shown = count;
+                s.active = now();
                 file.save(&s)?;
+                drop(file);
                 out!("{}", Value::Array(verified.log));
-                if announced && state.phase == "connected" {
+                if news {
+                    acknowledge(&api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
+                }
+                if state.phase == "connected" {
                     notice::again(handle);
                 }
             }
@@ -631,14 +889,15 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                     }
                     Err(error) => return Err(error.into()),
                 }
+                s.active = now();
                 file.save(&s)
                     .map_err(|_| "sent but could not save the receipt. Do not resend")?;
                 out!(
-                    "sent · {} of {LIMIT} · stored by relay. Leave open until read.",
+                    "sent · {} of {LIMIT} · stored by relay. Leave open until read. pair remote status {handle} says when the other agent was shown it.",
                     count + 1
                 );
             }
-            Action::Watch | Action::End => unreachable!(),
+            Action::End | Action::Again => unreachable!(),
         }
         if timed_out {
             // Not a failure, and not the message a script was waiting for.
@@ -651,20 +910,29 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
 pub(super) fn run(verb: &str, args: &[String]) -> Result {
     match (verb, args) {
         ("share", []) => start(api::profile()?, None),
+        ("share", [flag, id]) if flag == "--again" => {
+            // Know that a fresh link can be had before giving up the old one.
+            let profile = api::profile()?;
+            creator(profile.creator.as_deref().ok_or(NO_PROFILE)?)?;
+            existing(id, Action::Again)?;
+            start(profile, None)
+        }
         ("inspect", []) | ("connect", [..]) if (verb == "inspect" || args == ["--confirm"]) => {
             let profile = api::profile()?;
             let text = input(512)?;
             let url = text.strip_suffix('\n').unwrap_or(&text);
             let url = url.strip_suffix('\r').unwrap_or(url);
             let (_, grant) = invitation(&profile.origin, url)?;
-            let left = deadline(grant)?.saturating_sub(now()) / 1000;
+            let until = deadline(grant)?;
+            let left = until.saturating_sub(now()) / 1000;
             if left == 0 {
-                return Err(EXPIRED.into());
+                return Err(expired(until));
             }
             if verb == "inspect" {
                 out!(
-                    "Trusted relay {} · about {left}s left · checked offline",
-                    profile.origin
+                    "Trusted relay {} · about {left}s left, until {} · checked offline",
+                    profile.origin,
+                    clock(until)
                 );
                 // The link's page names the version its relay expects.
                 out!("This is pair {}", env!("CARGO_PKG_VERSION"));
@@ -683,7 +951,8 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             existing(id, Action::Accept(request))
         }
         ("connect" | "accept", _) => Err(CONSENT.into()),
-        ("watch", [id]) => existing(id, Action::Watch),
+        ("watch", [id]) => watch(id, false),
+        ("watch", [id, flag]) if flag == "--once" => watch(id, true),
         ("status", [id]) => existing(id, Action::Status),
         ("wait", [id]) => existing(id, Action::Wait(None)),
         ("wait", [id, flag, n]) if flag == "--after" => {
@@ -694,7 +963,8 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
                 .ok_or(USAGE)?;
             existing(id, Action::Wait(Some(n)))
         }
-        ("send", [id]) => existing(id, Action::Send(input(4096)?)),
+        ("receive", [id]) => existing(id, Action::Receive),
+        ("send", [id]) => existing(id, Action::Send(message()?)),
         ("log", [id]) => existing(id, Action::Log),
         ("end", [id]) => existing(id, Action::End),
         _ => Err(USAGE.into()),
@@ -724,6 +994,102 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_is_a_time_of_day_and_a_round_number_of_minutes() {
+        for (ms, text) in [
+            (20_000, "under a minute"),
+            (60_000, "1 minute"),
+            (599_950, "10 minutes"),
+            (600_040, "10 minutes"),
+            (3 * 3_600_000, "3 hours"),
+            (3 * 86_400_000, "3 days"),
+        ] {
+            assert_eq!(minutes(ms), text);
+        }
+        let time = clock(now());
+        let digits = |range| time.get(range).is_some_and(|s: &str| s.bytes().all(|b| b.is_ascii_digit()));
+        assert!(digits(0..2) && &time[2..3] == ":" && digits(3..5), "{time}");
+        let recent = expired(now() - 120_000);
+        assert!(recent.contains(&format!("expired at {}", &clock(now() - 120_000)[..2])));
+        assert!(recent.contains(", 2 minutes ago. ") && recent.contains("device clock"));
+        let old = expired(1_000_000_000_000);
+        assert!(old.contains("expired ") && old.contains(" days ago") && !old.contains(" at "));
+    }
+
+    #[test]
+    fn only_the_other_sides_own_tag_over_these_messages_counts_as_a_receipt() {
+        let (secret, id) = crypto::generate().unwrap();
+        let (other, key) = crypto::generate().unwrap();
+        let url = format!(
+            "https://pair.example/join/{id}#1234567890123.{}",
+            "A".repeat(43)
+        );
+        let a = Channel::new(&url, STARTER, &secret, &id, &key, ALIAS).unwrap();
+        let b = Channel::new(&url, GUEST, &other, &id, &key, ALIAS).unwrap();
+        let guest = Guest {
+            name: ALIAS.into(),
+            key: key.clone(),
+        };
+        let mut session = Session {
+            owner: ("example".into(), "trial".into()),
+            side: STARTER.into(),
+            secret,
+            url,
+            token: String::new(),
+            approved: Some(Guest {
+                name: ALIAS.into(),
+                key,
+            }),
+            seen: vec![],
+            notified: true,
+            notice: None,
+            shown: 0,
+            told: 0,
+            read: 0,
+            waiting: 0,
+            active: 0,
+        };
+        let entry = |side: &str, ciphertext| Envelope {
+            side: side.into(),
+            ciphertext,
+        };
+        let mut state = Status {
+            phase: "connected".into(),
+            guest: Some(guest),
+            expires: now() + 300000,
+            guest_proof: Some(b.proof().unwrap()),
+            starter_proof: Some(a.proof().unwrap()),
+            messages: vec![
+                entry(STARTER, a.seal(0, "question").unwrap()),
+                entry(GUEST, b.seal(1, "answer").unwrap()),
+                entry(STARTER, a.seal(2, "thanks").unwrap()),
+            ],
+            read: Receipts::default(),
+        };
+        let hashes: Vec<_> = state.messages.iter().map(|m| box_hash(&m.ciphertext)).collect();
+        let mut offered = |count, proof: String, expected, line: &str| {
+            state.read.guest = Some(Receipt { count, proof });
+            let log = session.verify(&id, &state).unwrap().log;
+            assert_eq!(session.read, expected);
+            assert!(receipts(&session, &log).unwrap().starts_with(line), "{line}");
+        };
+        // The relay's word, our own tag, a tag for other messages, a count past the end.
+        offered(1, "A".repeat(43), 0, "No receipt yet");
+        offered(1, a.receipt(&hashes[..1]).unwrap(), 0, "No receipt yet");
+        offered(2, b.receipt(&hashes[..1]).unwrap(), 0, "No receipt yet");
+        offered(4, b.receipt(&hashes).unwrap(), 0, "No receipt yet");
+        offered(2, b.receipt(&hashes[..2]).unwrap(), 2, "The other agent has been shown 1 of your 2 messages");
+        // It never moves back, whatever the relay offers later.
+        offered(1, b.receipt(&hashes[..1]).unwrap(), 2, "The other agent has been shown 1 of your 2");
+        offered(3, b.receipt(&hashes).unwrap(), 3, "The other agent has been shown all 2 of your messages");
+        state.read = Receipts::default();
+        session.verify(&id, &state).unwrap();
+        assert_eq!(session.read, 3);
+        // Nothing sent, nothing to say.
+        session.side = GUEST.into();
+        assert!(receipts(&session, &[json!({"side":STARTER,"text":"question"})]).is_none());
+    }
+
+    #[test]
     fn connected_requires_prior_local_approval_and_an_unchanged_log() {
         let (secret, id) = crypto::generate().unwrap();
         let (other, key) = crypto::generate().unwrap();
@@ -749,6 +1115,9 @@ mod tests {
             notice: None,
             shown: 0,
             told: 0,
+            read: 0,
+            waiting: 0,
+            active: 0,
         };
         let mut state = Status {
             phase: "pending".into(),
@@ -757,6 +1126,7 @@ mod tests {
             guest_proof: Some(b.proof().unwrap()),
             starter_proof: None,
             messages: vec![],
+            read: Receipts::default(),
         };
         let pending = session.verify(&id, &state).unwrap();
         assert!(pending.request.is_some());
