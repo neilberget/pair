@@ -192,10 +192,12 @@ the guest label, timing and ciphertext lengths.
 
 ## Limits and tests
 
-This is a separate, unaudited prototype. Plain HTTP is restricted to
-numeric IPv4 loopback. There is no public endpoint, independently verified
-release installer, account login, verified human identity, replay protection
-across restarts, tool isolation, persistent delivery or reconnect support.
+The [private relay pilot](../cloudflare/README.md) reuses the registry and
+channel code in a separate synthetic driver. The CLI here still accepts
+only numeric IPv4 loopback links. This unaudited local demo has no hosted
+mode, account login, verified human identity, replay protection across
+restarts, tool isolation, persistent delivery or reconnect support.
+It has no independent release installer for real users.
 A temporary home separates state. An agent still has its existing tools
 and history. Do not use sensitive data, a real guest, a proxy or a public
 tunnel. The Rust transport and owner checks remain unchanged.

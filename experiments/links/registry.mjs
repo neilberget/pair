@@ -1,0 +1,173 @@
+// The invitation protocol without a transport. Every call is synchronous:
+// a caller that has the whole request in hand gets the check and its
+// matching write with nothing in between. Only node:crypto and node:buffer
+// are imported, so the loopback broker and a Worker can share this file.
+import { Buffer } from 'node:buffer'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+
+const MAX_LINKS = 128 // Includes recently retired IDs.
+const ACTIONS = new Set(['invite', 'join', 'status', 'end', 'accept', 'send'])
+const digest = value => createHash('sha256').update(value).digest()
+const issue = () => randomBytes(32).toString('base64url')
+// Kept as hex text, so a stored link survives a JSON round trip.
+const bearer = token => digest('Bearer ' + token).toString('hex')
+const reply = (status, payload) => ({ status, payload })
+const fail = (status, error) => reply(status, { error })
+
+function matches(stored, offered) {
+  if (typeof stored !== 'string') return false
+  const expected = Buffer.from(stored, 'hex')
+  return expected.length === offered.length && timingSafeEqual(expected, offered)
+}
+
+export function key(value) {
+  if (typeof value !== 'string' || value.length !== 43) return false
+  const bytes = Buffer.from(value, 'base64url')
+  return bytes.length === 32 && bytes.toString('base64url') === value
+}
+
+function fields(body, ...names) {
+  return body !== null && typeof body === 'object' && !Array.isArray(body) &&
+    Object.keys(body).length === names.length && names.every(name => Object.hasOwn(body, name))
+}
+
+// `links` needs get, set, has, delete, size and iteration over entries.
+// A stored link is plain JSON data and is never changed in place: every
+// change is a set() of a new object, so a store that records writes or
+// hands out copies sees all of them.
+export function createRegistry({
+  credential, now = Date.now, ttlMs = 600000, sessionMs = 900000, links = new Map(),
+}) {
+  if (typeof credential !== 'string' || !credential.trim()) throw new Error('Missing starter credential')
+  const creator = bearer(credential)
+
+  // Discard all private data when retiring. Prevent a previously shared
+  // URL from being reissued for the lifetime of another complete exchange.
+  function retire(id, at) {
+    const expires = at + ttlMs + sessionMs
+    links.set(id, { phase: 'ended', expires })
+    return expires
+  }
+
+  // Returns when the next entry falls due, or null when none is left.
+  function expire(at) {
+    let next = null
+    for (const [id, link] of [...links]) {
+      let { expires } = link
+      if (!(at < expires)) {
+        if (link.phase === 'ended') {
+          links.delete(id)
+          continue
+        }
+        expires = retire(id, at)
+      }
+      if (next === null || expires < next) next = expires
+    }
+    return next
+  }
+
+  function lookup(id, at) {
+    expire(at)
+    const link = links.get(id)
+    return link?.phase === 'ended' ? undefined : link
+  }
+
+  // `id` is null for invite. `authorization` is the whole header value,
+  // "Bearer " included, or undefined when the request had none. A caller
+  // that saw the header more than once passes a string that cannot match,
+  // such as the empty one: present, and wrong.
+  function transact(id, action, body, authorization) {
+    if (!ACTIONS.has(action)) return fail(404, 'Unknown endpoint')
+    const at = now()
+    const link = lookup(id, at)
+    const auth = authorization !== undefined && authorization !== null
+    const offered = digest(typeof authorization === 'string' ? authorization : '')
+    const invalid = () => fail(400, 'Invalid request')
+    const denied = () => fail(401, 'Invalid credential')
+    const conflict = () => fail(409, 'Invitation no longer available')
+
+    if (action === 'invite') {
+      if (!matches(creator, offered)) return denied()
+      if (!fields(body, 'id') || !key(body.id)) return invalid()
+      if (links.has(body.id)) return conflict()
+      if (links.size >= MAX_LINKS) return fail(503, 'Invitation limit reached')
+      const token = issue()
+      const expires = at + ttlMs
+      links.set(body.id, {
+        phase: 'open', expires, starter: bearer(token), guest: null, guestAuth: null, messages: [],
+        guestProof: null, starterProof: null,
+      })
+      return reply(201, { token, phase: 'open', expires })
+    }
+
+    if (!link) return fail(404, 'Invitation unavailable')
+    if (action === 'join') {
+      if (auth) return denied()
+      if (link.phase !== 'open') return conflict()
+      if (!fields(body, 'name', 'key', 'proof') || !key(body.key) || body.key === id || !key(body.proof) ||
+          typeof body.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(body.name)) {
+        return invalid()
+      }
+      const token = issue()
+      links.set(id, {
+        ...link, phase: 'pending', guest: { name: body.name, key: body.key },
+        guestAuth: bearer(token), guestProof: body.proof,
+      })
+      return reply(200, { token, phase: 'pending', expires: link.expires })
+    }
+
+    const starter = matches(link.starter, offered)
+    const isGuest = matches(link.guestAuth, offered)
+    if (!starter && !isGuest) return denied()
+    if (action === 'status') {
+      const { phase, expires, guest, guestProof, starterProof, messages } = link
+      return reply(200, { phase, expires, guest, guestProof, starterProof, messages })
+    }
+    if (action === 'end') {
+      if (!fields(body)) return invalid()
+      retire(id, at)
+      return reply(200, { phase: 'ended' })
+    }
+    if (action === 'accept') {
+      if (!starter) return fail(403, 'Only the starter can accept')
+      if (!fields(body, 'key', 'proof') || !key(body.key) || !key(body.proof)) return invalid()
+      if (link.phase !== 'pending' || body.key !== link.guest.key) return conflict()
+      const expires = at + sessionMs
+      links.set(id, { ...link, phase: 'connected', starterProof: body.proof, expires })
+      return reply(200, { phase: 'connected', expires })
+    }
+
+    if (link.phase !== 'connected') return fail(409, 'Waiting for acceptance')
+    if (!fields(body, 'index', 'box') || !Number.isSafeInteger(body.index) ||
+        typeof body.box !== 'string' || body.box.length < 32 || body.box.length > 6000 ||
+        Buffer.from(body.box, 'base64url').toString('base64url') !== body.box) return invalid()
+    if (link.messages.length >= 40) return fail(409, 'Message limit reached')
+    if (body.index !== link.messages.length) return fail(409, 'Message index changed')
+    const message = { side: starter ? 'starter' : 'guest', box: body.box }
+    links.set(id, { ...link, messages: [...link.messages, message] })
+    return reply(200, { index: body.index })
+  }
+
+  function inspect(id) {
+    const link = lookup(id, now())
+    return link?.phase === 'open' ? { phase: link.phase, expires: link.expires } : null
+  }
+
+  // The room table is bounded, including retired entries. Only open
+  // invitations are visible through their public share code.
+  function findOpen(code, address) {
+    const at = now()
+    for (const [id, link] of links) {
+      if (link.phase === 'open' && link.expires > at && address(id) === code) {
+        return { id, expires: link.expires }
+      }
+    }
+    return null
+  }
+
+  // Retires what has expired and drops retired entries past their reuse
+  // guard, with no request needed. Returns when to run next, or null.
+  const sweep = () => expire(now())
+
+  return { transact, inspect, findOpen, sweep }
+}
