@@ -8,8 +8,31 @@ use std::time::Duration;
 use ureq::{Agent, tls::TlsConfig};
 
 pub(super) const CLOSED: &str = "link closed or expired. Use remote end to remove its local keys";
-const INVALID: &str = "invalid response from the Pair relay";
-const UNAVAILABLE: &str = "relay unavailable. Check status before retrying a change";
+
+pub(super) enum RelayError {
+    Unavailable,
+    Busy,
+    Invalid,
+    Closed,
+    Refused,
+    Conflict,
+}
+
+impl From<RelayError> for String {
+    fn from(error: RelayError) -> String {
+        match error {
+            RelayError::Unavailable => "relay unavailable. Check the connection",
+            RelayError::Busy => "relay is busy. Try again later",
+            RelayError::Invalid => "invalid response from the Pair relay",
+            RelayError::Closed => CLOSED,
+            RelayError::Refused => "access refused. Check the link or pilot credentials",
+            RelayError::Conflict => {
+                "link already claimed or session changed. Check status before retrying"
+            }
+        }
+        .into()
+    }
+}
 
 fn origin_ok(origin: &str) -> bool {
     #[cfg(all(debug_assertions, feature = "link-local-tests"))]
@@ -84,7 +107,7 @@ impl Api {
         path: &str,
         token: &str,
         body: Option<Value>,
-    ) -> Result<T> {
+    ) -> std::result::Result<T, RelayError> {
         let uri = format!("{}/v2/{path}", self.origin);
         let auth = format!("Bearer {token}");
         let mut response = if let Some(data) = body {
@@ -96,28 +119,25 @@ impl Api {
         } else {
             self.agent.get(uri).header("Authorization", auth).call()
         }
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| RelayError::Unavailable)?;
         let status = response.status().as_u16();
         match status {
             201 if path == "invite" => {}
             200 if path != "invite" => {}
-            404 | 410 => return Err(CLOSED.into()),
-            401 | 403 => return Err("access refused. Check the link or pilot credentials".into()),
-            409 => {
-                return Err(
-                    "link already claimed or session changed. Check status before retrying".into(),
-                );
-            }
-            429 => return Err("relay is busy. Try again later".into()),
-            _ => return Err(INVALID.into()),
+            404 | 410 => return Err(RelayError::Closed),
+            401 | 403 => return Err(RelayError::Refused),
+            409 => return Err(RelayError::Conflict),
+            429 => return Err(RelayError::Busy),
+            500..=599 => return Err(RelayError::Unavailable),
+            _ => return Err(RelayError::Invalid),
         }
         let bytes = response
             .body_mut()
             .with_config()
             .limit(256 * 1024)
             .read_to_vec()
-            .map_err(|_| INVALID)?;
-        serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
+            .map_err(|_| RelayError::Invalid)?;
+        serde_json::from_slice(&bytes).map_err(|_| RelayError::Invalid)
     }
 }
 

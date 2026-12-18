@@ -1054,6 +1054,15 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
 }
 
 #[test]
+fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
+    let w = World::new();
+    let help = w.ok(CLAUDE, &["remote", "--help"]);
+    assert!(help.contains("wait timeout keeps your handle"));
+    assert!(help.contains("ask the starter to close that link"));
+    assert!(help.contains("check pair remote log HANDLE. Do not resend."));
+}
+
+#[test]
 fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     let w = World::new();
     let origin = option_env!("PAIR_LINK_ORIGIN").unwrap_or("https://links.example");

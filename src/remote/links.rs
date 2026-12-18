@@ -6,7 +6,7 @@ mod local;
 mod notice;
 
 use crate::Result;
-use api::{Api, CLOSED};
+use api::{Api, CLOSED, RelayError};
 use crypto::{Channel, key};
 use local::Record;
 use ring::digest::{SHA256, digest};
@@ -123,6 +123,25 @@ struct Issued {
     grant: Option<String>,
 }
 
+impl Issued {
+    fn url(&self, origin: &str, public: &str, link: Option<&str>) -> Result<String> {
+        check(self.expires > now())?;
+        if let Some(url) = link {
+            let (_, grant) = invitation(origin, url)?;
+            check(self.phase == "pending" && self.expires == deadline(grant)?)?;
+            Ok(url.to_owned())
+        } else {
+            let grant = self.grant.as_deref().ok_or(INVALID)?;
+            check(
+                self.phase == "open"
+                    && self.expires == deadline(grant)?
+                    && self.expires <= now() + 660_000,
+            )?;
+            Ok(format!("{origin}/join/{public}#{grant}"))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     side: String,
@@ -182,21 +201,24 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
     };
     let file = Record::create(&handle)?;
     let result = (|| {
-        let issued: Issued = api.call(&path, token, Some(body))?;
-        check(api::participant(&issued.token) && issued.expires > now())?;
-        let url = if let Some(url) = link.as_deref() {
-            let (_, grant) = invitation(&api.origin, url)?;
-            check(issued.phase == "pending" && issued.expires == deadline(grant)?)?;
-            url.to_owned()
-        } else {
-            let grant = issued.grant.as_deref().ok_or(INVALID)?;
-            check(
-                issued.phase == "open"
-                    && issued.expires == deadline(grant)?
-                    && issued.expires <= now() + 660_000,
-            )?;
-            format!("{}/join/{public}#{grant}", api.origin)
+        let issued: Issued = match api.call(&path, token, Some(body)) {
+            Ok(reply) => reply,
+            Err(RelayError::Unavailable | RelayError::Invalid) if side == GUEST => {
+                return Err("join unconfirmed. Do not rejoin. Please ask the starter for a fresh link after closing this one".into());
+            }
+            Err(RelayError::Conflict) if side == GUEST => {
+                return Err("link already claimed. Please ask the starter for a fresh link".into());
+            }
+            Err(e) => return Err(e.into()),
         };
+        check(api::participant(&issued.token))?;
+        let withdraw = |token: &str| {
+            let id = path.strip_suffix("/join").unwrap_or(&public);
+            let _ = api.call::<Value>(&format!("{id}/end"), token, Some(json!({})));
+        };
+        let url = issued
+            .url(&api.origin, &public, link.as_deref())
+            .inspect_err(|_| withdraw(&issued.token))?;
         let s = Session {
             owner,
             url,
@@ -207,11 +229,7 @@ fn start(profile: local::Profile, link: Option<String>) -> Result {
             seen: vec![],
             notified: false,
         };
-        if let Err(e) = file.save(&s) {
-            let (id, _) = invitation(&api.origin, &s.url)?;
-            let _ = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
-            return Err(e);
-        }
+        file.save(&s).inspect_err(|_| withdraw(&s.token))?;
         Ok(s)
     })();
     match result {
@@ -323,6 +341,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
     let api = Api::new(api::profile()?.origin);
     let watching = matches!(action, Action::Watch);
     let until = Instant::now() + Duration::from_secs(if watching { 600 } else { 30 });
+    let mut backoff = Duration::from_secs(1);
     loop {
         let file = Record::open(handle)?;
         let mut s: Session = file.read()?;
@@ -345,15 +364,29 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
             let closed = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
             match closed {
                 Ok(reply) => check(reply["phase"] == "ended")?,
-                Err(e) if e == CLOSED => (),
-                Err(e) => return Err(e),
+                Err(RelayError::Closed) => (),
+                Err(e) => return Err(e.into()),
             }
             file.remove()?;
             out!("ended · local keys removed");
             return Ok(());
         }
 
-        let state: Status = api.call(&id, &s.token, None)?;
+        // A temporary failure should not silently end the only watcher.
+        // Back off only for polling reads, with the local record unlocked.
+        let state: Status = match api.call(&id, &s.token, None) {
+            Err(RelayError::Unavailable | RelayError::Busy)
+                if matches!(action, Action::Watch | Action::Wait(_))
+                    && Instant::now() + backoff < until =>
+            {
+                drop(file);
+                sleep(backoff);
+                backoff = (2 * backoff).min(Duration::from_secs(8));
+                continue;
+            }
+            result => result?,
+        };
+        backoff = Duration::from_secs(1);
         let before = s.seen.len();
         let verified = s.verify(&id, &state)?;
         let count = verified.log.len();
@@ -394,6 +427,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
         match action {
             Action::Status | Action::Wait(_) => {
                 out!("{} · {handle} · {count} of {LIMIT} messages", state.phase);
+                if state.phase == "pending" {
+                    out!(
+                        "About {}s left to approve",
+                        state.expires.saturating_sub(now()).div_ceil(1000)
+                    );
+                }
                 if let Some(request) = verified.request {
                     out!("Request {request} · Guest · identity unverified");
                     out!(
@@ -426,9 +465,27 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 }
                 let encrypted = verified.pipe.ok_or(INVALID)?.seal(count, text)?;
                 let body = json!({"index":count,"box":encrypted});
-                let result: Value = api.call(&format!("{id}/send"), &s.token, Some(body))?;
-                check(result["index"].as_u64() == Some(count as u64))?;
-                s.seen.push(box_hash(&encrypted));
+                match api.call::<Value>(&format!("{id}/send"), &s.token, Some(body)) {
+                    Ok(result) if result["index"].as_u64() == Some(count as u64) => {
+                        s.seen.push(box_hash(&encrypted));
+                    }
+                    Err(RelayError::Unavailable | RelayError::Invalid) | Ok(_) => {
+                        // A lost reply can follow a committed POST. Read once, never
+                        // repost. A new count alone could be the peer's message.
+                        let stored = api.call::<Status>(&id, &s.token, None);
+                        let confirmed = stored.is_ok_and(|snapshot| {
+                            snapshot.messages.get(count).is_some_and(|entry| {
+                                entry.side == s.side && entry.ciphertext == encrypted
+                            }) && s.verify(&id, &snapshot).is_ok()
+                        });
+                        if !confirmed {
+                            return Err(format!(
+                                "send unconfirmed. Do not resend. Check pair remote log {handle}"
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
                 file.save(&s)
                     .map_err(|_| "sent but could not save the receipt. Do not resend")?;
                 out!(

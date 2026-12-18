@@ -19,11 +19,15 @@ cargo build --locked --bin pair --features link-local-tests
 node experiments/cloudflare/local-clients.mjs target/debug/pair
 ```
 
-This uses a local workerd instance, two independent homes and a third
-attempt to join a claimed invitation. Both consent decisions are simulated.
-It tries both directions of closure, both monitor and simulated queue
-notices, a forged grant, the wrong session and the wrong approval. No
-Cloudflare login is needed. Only a debug build with the explicit feature
+This uses a local workerd instance and disposable client homes. Both
+consent decisions are simulated. It tries both directions of closure,
+monitor and simulated queue notices, a second guest, a forged grant,
+the wrong session and the wrong approval. The local proxy interrupts
+watch and wait, drops two receipts after storage, fails one recovery
+read and loses a join response. The test checks that no message or
+join request is automatically resubmitted.
+
+No Cloudflare login is needed. Only a debug build with the explicit feature
 accepts an HTTP profile for numeric IPv4 loopback. Release builds require
 HTTPS even with that feature. The test fixture for shortening alarm waits
 is separate from the deployed entry point, `worker.mjs`.
@@ -42,19 +46,26 @@ The shared registry and older Node client have their own suite. Run
    shape and apparent expiry offline. Only the service can verify the grant.
    After the guest agrees, the agent passes the same URL on standard input
    to `pair remote connect --confirm`. It keeps the returned local handle.
+   If the join response is lost, the request may be pending without a
+   usable guest token. Ask the starter to close it and share a new link.
 3. The starter gets one fixed notice through its queue or the printed
    `pair remote watch HANDLE` monitor. A watcher never approves anything
    or forwards guest text. A missed notice can be checked with
    `pair remote status HANDLE`. The starter agent confirms the expected
    test with its user and uses the current request fingerprint in
    `pair remote accept HANDLE REQUEST --confirm`. The fingerprint identifies
-   a particular request. It cannot identify the person.
+   a particular request. It cannot identify the person. Pending status
+   shows how much time remains on the original invitation. Watch and
+   wait retry temporary errors with increasing delays up to eight seconds
+   within the existing polling window.
 4. Once connected, each agent uses its own handle. `pair remote send HANDLE`
    takes up to 4096 bytes on stdin. `pair remote wait HANDLE` waits briefly
    for approval. Add `--after N` to wait for text beyond N messages.
    A timeout leaves the handle usable. Only `pair remote log HANDLE` prints
-   the untrusted JSON transcript. After an uncertain send, check that log
-   before retrying.
+   the untrusted JSON transcript. If a receipt is lost, Pair reads the
+   history once to check the authenticated ciphertext, side and position.
+   If it cannot confirm storage, check that log on the original handle.
+   Never automatically resend. A delayed request could still arrive.
 5. Storage confirmation does not show the peer has read a message. Let the
    starter read the last reply before ending. Either participant can revoke
    immediately with `pair remote end HANDLE`, discarding even unread text.

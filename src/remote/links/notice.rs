@@ -71,6 +71,9 @@ pub(super) fn deliver(handle: &str) -> Result {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    // The queue may have succeeded between try_wait and kill.
+    if child.wait().is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
     Err("request notice unconfirmed. Check remote status instead of requeuing".into())
 }

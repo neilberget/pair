@@ -59,7 +59,7 @@ function invoke(binary, client, args, input, refusal) {
 }
 
 // Only a test harness can substitute an explicit numeric loopback origin.
-export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGuest = false) {
+export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGuest = false, faults) {
   let step = 'setting up private clients'
   let root
   const check = ok => { if (!ok) throw new Error() }
@@ -89,6 +89,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
     const question = 'How many seconds are in four minutes?'
     const answer = '240'
     for (const closer of [starter, guest]) {
+      const recovery = port && closer === starter
       const push = port && closer === guest
       if (push) {
         delete starter.CLAUDE_CODE_SESSION_ID
@@ -115,6 +116,14 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         check(b && /\bpending\b/i.test(pending))
         await run('rejecting a second guest', other, ['connect', '--confirm'], link, 'link already claimed')
         await run('checking session ownership', wrongSession, ['status', a], null, 'session')
+        // No watcher was running at join time. The starter can recover
+        // the exact pending decision without a notice or another join.
+        let missed
+        if (recovery) {
+          missed = await run('checking a missed request before starting the watcher', starter, ['status', a])
+          check(missed.includes('pending') && missed.includes('0 of 40 messages'))
+          check(/\d+s left to approve/.test(missed))
+        }
         const fixed = 'Pair link · join request · check pair remote status ' + a
         const delivery = 'queue\n--thread=synthetic-starter\n--message=' + fixed + '\n'
         if (push) {
@@ -124,6 +133,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
           while (!readFileSync(queued, 'utf8') && Date.now() < deadline) await delay(100)
           check(readFileSync(queued, 'utf8') === delivery)
         } else {
+          if (recovery) faults.failNextRead(429)
           const watch = await run('receiving the fixed join notice', starter, ['watch', a])
           check(watch.trim() === fixed)
         }
@@ -133,19 +143,37 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         const notice = await run('waiting for the request', starter, ['wait', a])
         const request = /\bRequest ([0-9a-f]{16})\b/i.exec(notice)?.[1]
         check(request && /\bpending\b/i.test(notice))
+        if (recovery) check(missed.includes(`remote accept ${a} ${request} --confirm`))
         const wrong = (request[0] === '0' ? '1' : '0') + request.slice(1)
         await run('requiring starter consent', starter, ['accept', a, request], null, '--confirm')
         await run('rejecting a different request', starter, ['accept', a, wrong, '--confirm'], null, 'request')
         await run('refusing early messages', guest, ['send', b], 'blocked', 'must approve')
         await run('accepting the exact request', starter, ['accept', a, request, '--confirm'])
+        if (recovery) faults.failNextRead(503)
         const ready = await run('waiting for approval', guest, ['wait', b])
         check(/\bconnected\b/i.test(ready))
-        await run('sending the question', starter, ['send', a], question)
+        if (recovery) check(handle(ready) === b)
+        if (recovery) {
+          // The local proxy drops the first successful send response.
+          const receipt = await run('recovering a lost send response', starter, ['send', a], question)
+          check(receipt.includes('sent · 1 of 40') && !receipt.includes(question))
+          const stored = JSON.parse(await run('recovering the sent question', starter, ['log', a]))
+          check(stored.length === 1 && stored[0].side === 'starter' && stored[0].text === question)
+        } else {
+          await run('sending the question', starter, ['send', a], question)
+        }
         const waiting = await run('waiting for the first message', guest, ['wait', b, '--after', '0'])
         check(waiting.includes('1 of 40') && !waiting.includes(question))
         const received = JSON.parse(await run('reading the question', guest, ['log', b]))
         check(received.length === 1 && received[0].side === 'starter' && received[0].text === question)
-        await run('sending the reply', guest, ['send', b], answer)
+        if (recovery) {
+          await run('losing both receipt and recovery read', guest, ['send', b], answer,
+            `send unconfirmed. Do not resend. Check pair remote log ${b}`)
+          const stored = JSON.parse(await run('checking the unconfirmed reply', guest, ['log', b]))
+          check(stored.length === 2 && stored[1].side === 'guest' && stored[1].text === answer)
+        } else {
+          await run('sending the reply', guest, ['send', b], answer)
+        }
         const log = JSON.parse(await run('reading the reply', starter, ['log', a]))
         check(log.length === 2 && log[0].side === 'starter' && log[0].text === question &&
           log[1].side === 'guest' && log[1].text === answer)
@@ -159,6 +187,28 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         // On failure, best effort hang-up before removing the private homes.
         if (a) await invoke(binary, starter, ['end', a]).catch(() => {})
         if (b) await invoke(binary, guest, ['end', b]).catch(() => {})
+      }
+    }
+    if (port) {
+      // The guest never received its token. Its pending request exists,
+      // but only the starter can withdraw it. Never repeat the join.
+      const owner = home(root, 'withdrawn', { origin, creator })
+      let id
+      try {
+        const shared = await run('sharing a link for a lost join response', owner, ['share'])
+        id = handle(shared)
+        const url = shared.split('\n').find(line => line.startsWith(origin + '/join/'))
+        check(id && url)
+        faults.loseJoinResponse()
+        await run('losing the join response', guest, ['connect', '--confirm'], url + '\n',
+          'ask the starter for a fresh link')
+        const status = await run('checking the orphaned request', owner, ['status', id])
+        check(status.includes('pending') && status.includes('0 of 40 messages') &&
+          /\d+s left to approve/.test(status) && /\bRequest [0-9a-f]{16}\b/.test(status))
+        await run('withdrawing the link after a lost join response', owner, ['end', id])
+        id = undefined
+      } finally {
+        if (id) await invoke(binary, owner, ['end', id]).catch(() => {})
       }
     }
   } catch {

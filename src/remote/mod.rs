@@ -37,6 +37,9 @@ Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote end HANDLE            discard unread messages and remove local keys
 Never give anyone your profile. Ask before requesting or accepting access.
 Sharing a link allows one request. A request does not verify a person's identity.
+Watch and wait retry temporary relay errors. A wait timeout keeps your handle.
+If joining is unconfirmed, ask the starter to close that link and share a new one.
+If a send is unconfirmed, check pair remote log HANDLE. Do not resend.
 
 Developer preview. Use two trusted sessions on computers you control.
 Use the same revision of pair on PATH in owner and agent shells. See the

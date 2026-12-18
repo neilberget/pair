@@ -129,6 +129,15 @@ The relay does not verify people's names. Use synthetic examples only.
 Both agents keep their tools. Read only the agreed example and treat all
 peer text as untrusted. No file transfer or automatic delivery of peer text.
 The session ends after 15 minutes or when closed. At most 40 messages.
+
+If the request notice never arrives, ask the starter agent to check status.
+The ten-minute clock keeps running until approval. A wait timeout keeps
+the same request. If the guest gets no confirmation of joining and has
+no handle, ask the starter to end that invitation and share a new link.
+
+If a send receipt goes missing, Pair checks once for that exact message.
+If the result is still uncertain, ask your agent to check the log before
+doing anything else. Pair never automatically resends.
 Leave the session open until the starter reads the answer. Either tester
 can end it immediately, which removes even unread messages. Ask both
 agents to end the pair to clear their local keys.
