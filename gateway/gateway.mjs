@@ -5,9 +5,9 @@
 // run. README.md has all of it.
 // Never serve code, return a private key, or log a URL, header or message.
 import { DurableObject } from 'cloudflare:workers'
-import { common, here, readBody, refuse } from './http.mjs'
+import { common, here, readBody, readBytes, refuse } from './http.mjs'
 import { preview } from './landing.mjs'
-import { createRegistry, key, most } from './registry.mjs'
+import { createRegistry, FILE_HEADER, key, MAX_FILE_BYTES, most } from './registry.mjs'
 import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './grants.mjs'
 
 const first = links => links.entries().next().value ?? []
@@ -15,6 +15,8 @@ const first = links => links.entries().next().value ?? []
 const named = (env, id) => env.ROOMS.getByName('v2:' + id)
 const TOKEN = /^[A-Za-z0-9._-]{1,128}$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+// Rows of a stored file, each well under the 2 MiB a SQLite value may hold.
+const CHUNK = 512 * 1024
 const signIn = () => Response.json({ error: 'Sign-in required' }, { status: 403, headers: common })
 
 // The name the host vouches for behind a sign-in token, or null: no host
@@ -60,10 +62,24 @@ export class PairRoom extends DurableObject {
   // with no request. What it throws is dropped: it cannot fail the relay.
   observe(_event) {}
 
+  #chunked = false
+
+  // The table of stored files' ciphertext, made the first time it is needed.
+  #chunks() {
+    if (!this.#chunked) {
+      this.ctx.storage.sql.exec(
+        'CREATE TABLE IF NOT EXISTS file_chunks (file_id TEXT NOT NULL, seq INTEGER NOT NULL, ' +
+        'data BLOB NOT NULL, PRIMARY KEY (file_id, seq))')
+      this.#chunked = true
+    }
+    return this.ctx.storage.sql
+  }
+
   // `subject` and `actor` only label the event. Neither is checked or stored.
   // `user` is a name the host vouched for in relay(). The room keeps it.
   // `limits` is what the host allows a new room, and the registry checks it.
-  async perform({ action, id, body, authorization, subject, actor, user, limits }) {
+  // `file` is a file's ID, and `data` the ciphertext of one to upload.
+  async perform({ action, id, body, authorization, subject, actor, user, limits, file, data }) {
     const storage = this.ctx.storage
     const links = storage.kv.get('room') ?? new Map()
     const [held, before] = first(links)
@@ -73,14 +89,35 @@ export class PairRoom extends DurableObject {
     let result
     if (action === 'close') {
       result = { status: registry.close(held) ? 200 : 404, payload: null }
+    } else if (action === 'upload') {
+      result = registry.record(id, file, data?.byteLength, authorization)
+    } else if (action === 'download') {
+      result = registry.stored(id, file, authorization)
+      if (result.status === 200) result = this.#read(file, result)
     } else if (action !== 'alarm') {
       result = registry.transact(id, action, body, authorization, user, limits)
     }
     const [room, after] = first(links)
-    if (after !== before) {
-      if (after) storage.kv.put('room', links)
-      else storage.kv.delete('room')
-    }
+    // Files live only while their room is connected. Once it is not, no
+    // ciphertext of theirs is kept. The clock and the host check every time.
+    const wipe = after?.phase !== 'connected' &&
+      (before?.phase === 'connected' || action === 'alarm' || action === 'close')
+    const upload = action === 'upload' && result.status === 201
+    // The bytes and the room that counts them are stored together, or neither is.
+    storage.transactionSync(() => {
+      if (upload) {
+        const sql = this.#chunks()
+        for (let seq = 0; seq * CHUNK < data.byteLength; seq++) {
+          const part = data.slice(seq * CHUNK, (seq + 1) * CHUNK)
+          sql.exec('INSERT INTO file_chunks (file_id, seq, data) VALUES (?, ?, ?)', file, seq, part.buffer)
+        }
+      }
+      if (wipe) this.#chunks().exec('DELETE FROM file_chunks')
+      if (after !== before) {
+        if (after) storage.kv.put('room', links)
+        else storage.kv.delete('room')
+      }
+    })
     if (after && (action === 'alarm' || after.expires !== before?.expires)) {
       await storage.setAlarm(after.expires)
     }
@@ -90,6 +127,20 @@ export class PairRoom extends DurableObject {
       try { await this.observe(event) } catch {}
     }
     return result
+  }
+
+  // A stored file's ciphertext, read in one step with the check that allowed it.
+  #read(file, allowed) {
+    const rows = this.#chunks().exec('SELECT data FROM file_chunks WHERE file_id = ? ORDER BY seq', file).toArray()
+    const length = rows.reduce((sum, row) => sum + row.data.byteLength, 0)
+    if (length !== allowed.payload.size + FILE_HEADER) return { status: 503, payload: { error: 'Unavailable' } }
+    const bytes = new Uint8Array(length)
+    let at = 0
+    for (const { data } of rows) {
+      bytes.set(new Uint8Array(data), at)
+      at += data.byteLength
+    }
+    return { ...allowed, data: bytes }
   }
 
   // For the host alone, through closeRoom. No credential is involved.
@@ -111,6 +162,8 @@ export class PairRoom extends DurableObject {
 // token beside a join grant to be named to the other side.
 async function v2(request, env, url, hooks) {
   if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return refuse(403)
+  const files = /^\/v2\/([A-Za-z0-9_-]{43})\/files\/([A-Za-z0-9_-]{43})$/.exec(url.pathname)
+  if (files) return await filed(request, env, files[1], files[2])
   const route = /^\/v2\/(?:(invite)|([A-Za-z0-9_-]{43})(?:\/(join|accept|send|end|read))?)$/.exec(url.pathname)
   if (!route || (!route[1] && !key(route[2]))) return refuse(404)
   let id = route[2]
@@ -166,6 +219,28 @@ async function v2(request, env, url, hooks) {
     payload = { ...payload, token: wrapToken(env, id, 'guest', payload.token) }
   }
   return Response.json(payload, { status, headers: common })
+}
+
+// One encrypted file of a connected room: POST stores its ciphertext once,
+// GET gives it back to either side. The relay never sees its key or name,
+// only its size. The room object checks the token, phase and limits again.
+async function filed(request, env, id, fileId) {
+  if (!key(id) || !key(fileId)) return refuse(404)
+  const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
+  const held = unwrapToken(env, id, offered)
+  if (!held) return refuse(401)
+  const upload = request.method === 'POST'
+  if (!upload && request.method !== 'GET') return refuse(405)
+  const data = upload ? await readBytes(request, MAX_FILE_BYTES + FILE_HEADER) : undefined
+  if (data instanceof Response) return data
+  const { status, payload, data: bytes } = await named(env, id).perform({
+    action: upload ? 'upload' : 'download', id, file: fileId, data,
+    authorization: 'Bearer ' + held.raw, actor: held.role,
+  })
+  if (!bytes) return Response.json(payload, { status, headers: common })
+  return new Response(bytes, {
+    status, headers: { ...common, 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.byteLength) },
+  })
 }
 
 // The answer to a request under /v2/ or /join/, or null for any other

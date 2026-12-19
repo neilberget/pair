@@ -1,8 +1,8 @@
 # Pair gateway
 
 The relay behind `pair remote share`: a Cloudflare Worker with one Durable
-Object per invitation. It passes encrypted text between two Pair clients
-and holds it only while their session runs: fifteen minutes for clients up
+Object per invitation. It passes encrypted text, and files when both
+clients take them, between two Pair clients and holds them only while their session runs: fifteen minutes for clients up
 to v0.6.1, an hour for newer ones, and never more than four. It never has
 a key that opens a message. Deploy it as it is, or mount it in a Worker of your own that
 wants to know when rooms open and close.
@@ -103,6 +103,8 @@ export default {
 - **Order.** Events from one room can reach a slow host out of order.
   Each carries the whole count and phase, so write them so that an older
   one cannot undo a newer one.
+- **Files.** An upload is not an event. The message that names a file is
+  a `send` like any other.
 - **Failure.** The relay's answer waits for `observe`. What it throws is
   dropped, so a failing host loses the event and the room carries on.
 - **Closing.** `closeRoom` checks no credential. It is for code that holds
@@ -146,6 +148,39 @@ const answer = await relay(request, env, {
   a join can lower both. Events carry `maxMessages`. `limits` is only a
   flag: a client cannot ask for a number, and any other value is a 400.
 - **Messages stay 4096 bytes** of text each, whatever the room's limits.
+
+### Encrypted files
+
+A room can also hold files, sealed by the client with a key the relay
+never has. Each is at most 10 MiB, a room holds at most 20 and 50 MiB
+in all, counted by plaintext size, and whatever a room's other limits.
+
+- **Older clients.** Pair up to v0.7.0 cannot read a file, so a room
+  takes them only if both of its clients ask. A client asks by adding
+  `"files": true` to its invite or join body. A join without it makes a
+  room without files, even if its invite asked. In a room that takes them,
+  the answers to invite, join and status carry
+  `files: { maxFileBytes, maxTotalBytes, maxFiles }`. Elsewhere they carry
+  no `files` at all. Like `limits`, it is only a flag: any other value is a 400.
+- **Storing.** `POST /v2/ID/files/FILE`, with the participant's token as
+  its bearer, `Content-Type: application/octet-stream` and the ciphertext
+  as its body: a 12-byte IV, the sealed bytes and a 16-byte tag. `FILE` is
+  32 random bytes as unpadded base64url, chosen by the sender. The answer
+  is 201 `{ id, size }`, with the plaintext size. A body over 10 MiB and
+  28 bytes is a 413, one of 28 bytes or fewer a 400, any other type a 415.
+  A room not yet connected, a file ID already used and a room that is full
+  are each a 409, as is a room that does not take files.
+- **Fetching.** `GET` on the same path, by either side, gives the
+  ciphertext back as `application/octet-stream`, or a 404 for a file the
+  room does not hold.
+- **Naming.** The sender then sends a message with `"kind": "file"` beside
+  its `index` and `box`, sealed as any other message is, holding what the
+  other side needs to fetch and open the file. Status lists it with its
+  `kind`. In a room without files such a message is a 400.
+- **Storage.** The ciphertext is kept in the room's own SQLite storage, in
+  rows of 512 KiB. When the room ends, is closed or runs out of time, every
+  row of it is deleted in the same step. The relay sees only each file's
+  ID, size and timing.
 
 ### Signing users in
 
@@ -348,7 +383,8 @@ never contacts the service. An access refusal gives no proof of closure.
 
 This is an unaudited synthetic pilot. The relay sees metadata including
 public keys, timing, aliases and message sizes. Users still need an
-independently trusted installation. No global room quota is implemented.
+independently trusted installation. No global room quota is implemented,
+and a room's files are bounded only by its own limits.
 A creation grant cannot be revoked by itself: its holder can create rooms
 until it expires, and rotating the signing key invalidates all grants and
 participant tokens. A sign-in token can be revoked, by the host that

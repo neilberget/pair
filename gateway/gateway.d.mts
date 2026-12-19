@@ -61,7 +61,10 @@ export interface RelayHooks {
     Partial<RoomLimits> | null | undefined | Promise<Partial<RoomLimits> | null | undefined>
 }
 
-/** One change to one room. Metadata only: never a message, key, proof or token. */
+/**
+ * One change to one room. Metadata only: never a message, key, proof or token.
+ * A file's upload is no event, and the message that names a file is a `send`.
+ */
 export interface RoomEvent {
   type: 'invite' | 'join' | 'accept' | 'send' | 'end'
   /** The room's ID: the 43 characters in its link's path. */
@@ -87,7 +90,12 @@ export interface RoomEvent {
   by?: 'starter' | 'guest' | 'host' | 'expiry'
 }
 
-/** Export a subclass of this from the host Worker and bind it as ROOMS. */
+/**
+ * Export a subclass of this from the host Worker and bind it as ROOMS. A room
+ * that takes files keeps their ciphertext in its own SQLite table,
+ * `file_chunks`, until it is no longer connected. A subclass leaves that
+ * table alone.
+ */
 export class PairRoom<Env extends GatewayEnv = GatewayEnv> extends DurableObject<Env> {
   /**
    * Override to learn of changes. Runs after each is stored, and the relay's

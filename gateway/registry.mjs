@@ -30,6 +30,19 @@ const cap = (limits, ...names) =>
 // How many messages a stored room takes. One stored before rooms kept their limits takes 40.
 export const most = link => link.limits?.maxMessages ?? ASSUMED.maxMessages
 
+// Encrypted files, for rooms whose two clients both say `files: true`. Sizes
+// are of the plaintext. A stored file is its ciphertext: a 12-byte IV, then
+// the sealed bytes and a 16-byte tag, so FILE_HEADER more than the plaintext.
+export const MAX_FILE_BYTES = 10 * 1024 * 1024
+export const FILE_HEADER = 28
+export const MAX_TOTAL_FILE_BYTES = 50 * 1024 * 1024
+export const MAX_FILES = 20
+// What invite, join and status say of them, in a room that takes files.
+const FILES = { maxFileBytes: MAX_FILE_BYTES, maxTotalBytes: MAX_TOTAL_FILE_BYTES, maxFiles: MAX_FILES }
+const filing = link => link.filesEnabled === true ? { files: FILES } : {}
+// The same room with no trace of files, for one where a side never asked.
+const unfiled = ({ filesEnabled, fileMeta, totalFileBytes, ...link }) => link
+
 function matches(stored, offered) {
   if (typeof stored !== 'string') return false
   const expected = Buffer.from(stored, 'hex')
@@ -137,7 +150,7 @@ export function createRegistry({
     if (action === 'invite') {
       if (!matches(creator, offered)) return denied()
       // `verified: true` lets only a guest with a verified name ask to join.
-      if (!flagged(body, ['verified', 'limits'], 'id') || !key(body.id)) return invalid()
+      if (!flagged(body, ['verified', 'limits', 'files'], 'id') || !key(body.id)) return invalid()
       const only = body.verified === true
       if (links.has(body.id)) return conflict()
       if (links.size >= MAX_LINKS) return fail(503, 'Invitation limit reached')
@@ -150,16 +163,18 @@ export function createRegistry({
         guestProof: null, starterProof: null, limits: allowed,
         ...((user || only) && { users: { starter: user ?? null, guest: null } }),
         ...(only && { verifiedOnly: true }),
+        // Only a room whose starter takes files keeps any record of them.
+        ...(body.files === true && { filesEnabled: true, fileMeta: [], totalFileBytes: 0 }),
       }
       links.set(body.id, link)
-      return reply(201, { token, phase: 'open', expires, ...told(link), ...signed(link) })
+      return reply(201, { token, phase: 'open', expires, ...told(link), ...signed(link), ...filing(link) })
     }
 
     if (!link) return fail(404, 'Invitation unavailable')
     if (action === 'join') {
       if (auth) return denied()
       if (link.phase !== 'open') return conflict()
-      if (!flagged(body, ['limits'], 'name', 'key', 'proof') || !key(body.key) || body.key === id || !key(body.proof) ||
+      if (!flagged(body, ['limits', 'files'], 'name', 'key', 'proof') || !key(body.key) || body.key === id || !key(body.proof) ||
           typeof body.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(body.name)) {
         return invalid()
       }
@@ -167,13 +182,17 @@ export function createRegistry({
       if (link.verifiedOnly && !user) return fail(403, 'Sign-in required')
       const token = issue()
       const allowed = body.limits === true ? held(link) : cap(held(link), 'sessionTtlMs', 'maxMessages')
+      // A guest that does not take files makes a room without them, so a
+      // newer starter never sends that guest a file it cannot read.
       const pending = {
-        ...link, phase: 'pending', guest: { name: body.name, key: body.key },
+        ...(body.files === true ? link : unfiled(link)), phase: 'pending', guest: { name: body.name, key: body.key },
         guestAuth: bearer(token), guestProof: body.proof, limits: allowed,
         ...(user && { users: { starter: link.users?.starter ?? null, guest: user } }),
       }
       links.set(id, pending)
-      return reply(200, { token, phase: 'pending', expires: link.expires, ...told(pending), ...signed(pending) })
+      return reply(200, {
+        token, phase: 'pending', expires: link.expires, ...told(pending), ...signed(pending), ...filing(pending),
+      })
     }
 
     const starter = matches(link.starter, offered)
@@ -183,6 +202,7 @@ export function createRegistry({
       const { phase, expires, guest, guestProof, starterProof, messages, read = {} } = link
       return reply(200, {
         phase, expires, guest, guestProof, starterProof, messages, read, ...told(link), ...signed(link),
+        ...filing(link),
       })
     }
     if (action === 'end') {
@@ -213,14 +233,58 @@ export function createRegistry({
       links.set(id, { ...link, read: { ...link.read, [side]: { count: body.count, proof: body.proof } } })
       return reply(200, { count: body.count })
     }
-    if (!fields(body, 'index', 'box') || !Number.isSafeInteger(body.index) ||
+    // A file's message is the sealed note that names it, in a room that takes files.
+    const file = body?.kind === 'file' && link.filesEnabled === true
+    if (!(file ? fields(body, 'index', 'box', 'kind') : fields(body, 'index', 'box')) ||
+        !Number.isSafeInteger(body.index) ||
         typeof body.box !== 'string' || body.box.length < 32 || body.box.length > 6000 ||
         Buffer.from(body.box, 'base64url').toString('base64url') !== body.box) return invalid()
     if (link.messages.length >= held(link).maxMessages) return fail(409, 'Message limit reached')
     if (body.index !== link.messages.length) return fail(409, 'Message index changed')
-    const message = { side: starter ? 'starter' : 'guest', box: body.box }
+    const message = { side: starter ? 'starter' : 'guest', box: body.box, ...(file && { kind: 'file' }) }
     links.set(id, { ...link, messages: [...link.messages, message] })
     return reply(200, { index: body.index })
+  }
+
+  // The room and side behind a participant's token, for one file, or the
+  // refusal to give instead. Files move only in a connected room that takes them.
+  function participant(id, fileId, authorization) {
+    if (!key(fileId)) return { refusal: fail(400, 'Invalid request') }
+    const link = lookup(id, now())
+    if (!link) return { refusal: fail(404, 'Invitation unavailable') }
+    const offered = digest(typeof authorization === 'string' ? authorization : '')
+    const starter = matches(link.starter, offered)
+    if (!starter && !matches(link.guestAuth, offered)) return { refusal: fail(401, 'Invalid credential') }
+    if (link.phase !== 'connected') return { refusal: fail(409, 'Waiting for acceptance') }
+    if (link.filesEnabled !== true) return { refusal: fail(409, 'Files unavailable') }
+    return { link, side: starter ? 'starter' : 'guest' }
+  }
+
+  // Records that `length` bytes of ciphertext were given for a new file.
+  // Only the size is kept here: the caller stores the bytes, and only after a
+  // 201, in the same step as the room. `authorization` is as for transact.
+  function record(id, fileId, length, authorization) {
+    if (!Number.isSafeInteger(length) || length <= FILE_HEADER) return fail(400, 'Invalid request')
+    const size = length - FILE_HEADER
+    if (size > MAX_FILE_BYTES) return fail(413, 'File too large')
+    const { refusal, link, side } = participant(id, fileId, authorization)
+    if (refusal) return refusal
+    if (link.fileMeta.some(file => file.id === fileId)) return fail(409, 'File already exists')
+    if (link.fileMeta.length >= MAX_FILES || link.totalFileBytes + size > MAX_TOTAL_FILE_BYTES) {
+      return fail(409, 'File limit reached')
+    }
+    links.set(id, {
+      ...link, fileMeta: [...link.fileMeta, { id: fileId, side, size }], totalFileBytes: link.totalFileBytes + size,
+    })
+    return reply(201, { id: fileId, size })
+  }
+
+  // Whether a participant may fetch a file the room holds, and its plaintext size.
+  function stored(id, fileId, authorization) {
+    const { refusal, link } = participant(id, fileId, authorization)
+    if (refusal) return refusal
+    const file = link.fileMeta.find(file => file.id === fileId)
+    return file ? reply(200, { id: fileId, size: file.size }) : fail(404, 'File unavailable')
   }
 
   function inspect(id) {
@@ -254,5 +318,5 @@ export function createRegistry({
     return true
   }
 
-  return { transact, inspect, findOpen, sweep, close }
+  return { transact, record, stored, inspect, findOpen, sweep, close }
 }

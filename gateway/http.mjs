@@ -33,3 +33,29 @@ export async function readBody(request) {
     return refuse(400)
   }
 }
+
+// The whole binary body, as bytes, of at most `most` of them, or the refusal
+// to send instead. A length declared too large is refused before reading.
+export async function readBytes(request, most) {
+  if (!/^application\/octet-stream$/i.test(request.headers.get('content-type') ?? '')) return refuse(415)
+  if (Number(request.headers.get('content-length')) > most) return refuse(413)
+  if (!request.body) return refuse(400)
+  const chunks = []
+  let length = 0
+  try {
+    for await (const chunk of request.body) {
+      length += chunk.length
+      if (length > most) return refuse(413)
+      chunks.push(chunk)
+    }
+  } catch {
+    return refuse(400)
+  }
+  const bytes = new Uint8Array(length)
+  let at = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, at)
+    at += chunk.length
+  }
+  return bytes
+}
