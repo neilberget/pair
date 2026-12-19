@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 
 // The release a first-time guest installs. Raise it with `version` in Cargo.toml.
-export const release = 'v0.6.0-pilot.5'
+export const release = 'v0.6.0-pilot.6'
 const installer = 'https://github.com/neilberget/pair/releases/download/' + release + '/install.sh'
 
 const styles = `
