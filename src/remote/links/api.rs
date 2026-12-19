@@ -202,17 +202,22 @@ impl Api {
         self.request(path, token, body, None)
     }
 
-    pub fn request<T: DeserializeOwned>(
+    // Session codes live outside /v2. Only a room join can carry a second
+    // credential, and it must belong to this exact relay.
+    pub fn code(&self, code: &str, token: &str, body: Option<Value>) -> Result<Response<Body>> {
+        Ok(self.send(&format!("codes/{code}"), token, body, None)?)
+    }
+
+    fn send(
         &self,
         path: &str,
         token: &str,
         body: Option<Value>,
         login: Option<&Login>,
-    ) -> std::result::Result<T, RelayError> {
-        let uri = format!("{}/v2/{path}", self.origin);
+    ) -> std::result::Result<Response<Body>, RelayError> {
+        let uri = format!("{}/{path}", self.origin);
         let auth = format!("Bearer {token}");
-        let is_status = body.is_none();
-        let response = if let Some(data) = body {
+        if let Some(data) = body {
             let mut post = self
                 .agent
                 .post(uri)
@@ -230,7 +235,18 @@ impl Api {
         } else {
             self.agent.get(uri).header("Authorization", auth).call()
         }
-        .map_err(|_| RelayError::Unavailable)?;
+        .map_err(|_| RelayError::Unavailable)
+    }
+
+    pub fn request<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        login: Option<&Login>,
+    ) -> std::result::Result<T, RelayError> {
+        let is_status = body.is_none();
+        let response = self.send(&format!("v2/{path}"), token, body, login)?;
         let status = response.status().as_u16();
         match status {
             201 if path == "invite" => {}

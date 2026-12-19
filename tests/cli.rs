@@ -865,6 +865,10 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         assert!(skill.contains("Only the owner runs `pair remote follow HANDLE`"));
+        assert!(skill.contains("pair remote join CODE --confirm"));
+        assert!(skill.contains("trusts the relay to introduce the two keys"));
+        assert!(skill.contains("16 hex digits after `Request`"));
+        assert!(skill.contains("even from the same account"));
         let (_, guest) = skill.split_once("**I got a link.**").unwrap();
         let (guest, _) = guest.split_once("**A request arrives.**").unwrap();
         assert!(!guest.contains("pair remote --help"));
@@ -1230,6 +1234,30 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     assert!(help.contains("unchanged for 7 hours"));
     assert!(help.contains("up to 4 hours or 200 messages"));
     assert!(help.contains("pair remote follow HANDLE [--once]"));
+}
+
+#[test]
+fn session_codes_require_a_valid_code_and_owner_sign_in() {
+    let w = World::new();
+    let help = w.ok(CLAUDE, &["remote", "--help"]);
+    assert!(help.contains("pair remote join CODE [--confirm]"));
+    assert!(help.contains("16 hex digits after Request"));
+    for code in ["", "BCDFGHJ", "BCDFGHJK2", "ABCD-EFGH", "BCDF-GH01", "BCDF-GHJL", "BCDF-GH/Y", "BCDF\tGHJK"] {
+        let result = w.run(CLAUDE, &["remote", "join", code, "--confirm"]);
+        assert_ne!(result.code, 0);
+        assert!(result.err.contains("invalid session code"), "{result:?}");
+    }
+    for args in [
+        &["remote", "join", "BCDF-GHJK"][..],
+        &["remote", "join", " \t mn-pq rs-tv ", "--confirm"],
+        &["remote", "join", "WXZ23456"],
+        &["remote", "join", "23456789"],
+    ] {
+        let result = w.run(CLAUDE, args);
+        assert_ne!(result.code, 0);
+        assert!(result.err.contains("pair remote login") && result.err.contains("own terminal"), "{result:?}");
+    }
+    assert!(w.files().is_empty());
 }
 
 #[test]

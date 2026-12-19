@@ -28,6 +28,7 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote login [ORIGIN]        sign in to a trusted relay in your own terminal
   pair remote logout                remove the sign-in and try to revoke it at the relay
   pair remote whoami                show the saved account and relay offline, or Not signed in
+  pair remote join CODE [--confirm]  use an eight-character session code while signed in
   pair remote share                 create one expiring link and show how the guest sees you
   pair remote share --verified      allow signed-in guests only
   pair remote share --again HANDLE  replace an unused link with the same sign-in requirement
@@ -49,7 +50,7 @@ Cleanup is offline. It cannot close a session on the relay.
 Only the owner runs login, logout and follow in a separate terminal outside the agent.
 Ask your agent for the local handle. Follow leaves messages unread and sends no
 receipts. Ctrl-C stops only the display.
-Keep your profile and codes private. Agents can check pair remote whoami.
+Keep your profile and sign-in codes private. Agents can check pair remote whoami.
 Login uses ORIGIN, then ~/.config/pair/links.json, then the build's default.
 Never take ORIGIN from a link. Inspect and connect require the signed-in
 relay, the configured relay or, if neither is set, the build's default.
@@ -62,6 +63,12 @@ After requesting access, the guest sees the starter's account or an
 unverified identity. Before and after approval, status shows the guest
 and says if you both used the same account.
 Sharing a link allows one request. Ask before requesting or accepting access.
+For a session code like BCDF-GHJK, run join without --confirm first.
+Your own code starts a room or joins your own waiting room from another
+session. If someone else created the code or started the room, ask your
+user before repeating with --confirm. The starter still approves the request.
+Codes trust the relay to introduce both keys. Before approval, compare the
+16 hex digits after Request over a separate trusted channel if desired.
 The relay sets the limits. A link lasts up to 2 hours. After approval the
 session allows up to 4 hours or 200 messages total. Inspect works offline
 and shows only those upper bounds. Share shows the initial limits, connect
@@ -183,6 +190,12 @@ pub fn run(rest: Vec<String>) -> Result {
         "--help" | "-h" => {
             out!("{HELP}");
             Ok(())
+        }
+        // All owner-only bridge forms below require a route or socket flag.
+        "join" if matches!(args, [code, rest @ ..] if !code.starts_with("--")
+            && (rest.is_empty() || rest == ["--confirm"])) =>
+        {
+            links::join_code(&args[0], args.len() == 2)
         }
         "whoami" | "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
         | "send" | "log" | "end" => links::run(verb, args),

@@ -56,6 +56,7 @@ pub(super) fn reply(
         match header.to_ascii_lowercase().as_str() {
             "authorization" => assert!(auth.replace(value.to_owned()).is_none()),
             "pair-identity" => assert!(account.replace(value.to_owned()).is_none()),
+            "origin" | "sec-fetch-site" => panic!("unexpected browser header {header}"),
             "content-length" => length = Some(value.parse::<usize>().unwrap()),
             _ => (),
         }
@@ -65,7 +66,8 @@ pub(super) fn reply(
     let mut bytes = vec![0; length.unwrap_or_default()];
     reader.read_exact(&mut bytes).unwrap();
     let text = body.to_string();
-    write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+    let retry = if status == 429 { "Retry-After: 37\r\n" } else { "" };
+    write!(stream, "HTTP/1.1 {status} Test\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
     if bytes.is_empty() {
         Value::Null
     } else {
@@ -405,6 +407,9 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
         "@sam · signed in to {origin} (same account as yours)"
     )));
     let request = line.split_whitespace().nth(1).unwrap();
+    assert_eq!(request.len(), 16);
+    assert!(request.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert!(joined.lines().any(|s| s == format!("Request {request}")));
     let accept = agent(&starter, &["accept", handle, request, "--confirm"], "");
     status(&a, &state);
     let until = now_ms() + 900_000;

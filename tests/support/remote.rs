@@ -650,6 +650,10 @@ mod loopback;
 mod login;
 
 #[cfg(all(debug_assertions, feature = "link-local-tests"))]
+#[path = "codes.rs"]
+mod codes;
+
+#[cfg(all(debug_assertions, feature = "link-local-tests"))]
 #[path = "follow.rs"]
 mod follow;
 

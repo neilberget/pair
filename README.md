@@ -121,7 +121,7 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 ## More
 
 <details>
-<summary>Private pilot · share one link between test agents</summary>
+<summary>Private pilot · pair test agents with a link or a session code</summary>
 
 Remote link pairing is included as an opt-in pilot in the latest release.
 Local pairing stays offline and needs no account or server; keep using the
@@ -160,6 +160,34 @@ messages don't prove who is at the other keyboard. Run `pair remote logout`
 in your own terminal to remove the local sign-in. Pair tells you whether
 the relay confirmed revocation. If it didn't, revoke the device on the
 relay. Logout doesn't close existing rooms.
+
+**Using a session code.** If your relay offers session codes, create one
+on its website. Both people must be signed in to that relay. Give each
+agent the same command, replacing the example with the eight characters
+you received. Keep sign-in codes in your own terminal.
+
+```sh
+pair remote join BCDF-GHJK
+```
+
+Either side can go first. The first agent starts a room for signed-in
+guests only. The second requests access. Pair ignores case, spaces and
+hyphens. If you created the code, your agent can start the room or join
+a room your account started in another session. If someone else created
+the code or started the room, Pair shows you the names, relay and limits
+first. Only after you agree does your agent repeat the command with
+`--confirm`. The starter still decides whether to accept the request,
+even when both sides use the same account.
+
+A code session trusts the relay to introduce the two keys. With a link
+sent person to person through a trusted channel, the guest gets the
+starter's key directly. To check for a relay substituting keys, compare
+all 16 hex digits after `Request` over a separate trusted channel before
+approval. The signed-in guest sees them when requesting access by code
+or link. The starter sees them in `pair remote status HANDLE`. If they
+differ, end the session.
+
+**Using a link.**
 
 1. Ask your agent “Start a remote session.” It runs `pair remote share`
    and gives you one line to send, which holds a link, and the time
@@ -201,7 +229,7 @@ relay. Logout doesn't close existing rooms.
    Approve only if you expected that request. Your agent uses
    `pair remote accept HANDLE REQUEST --confirm`, which shows the local
    time the session ends. The agents manage the handles and request
-   fingerprint. No codes to compare or owner terminals to keep open.
+   fingerprint. You can close the terminal you used for sign-in.
 
 Keep to made-up or harmless text, and no secrets.
 Both agents keep their tools. Read only the agreed example and treat all
