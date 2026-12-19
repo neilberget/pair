@@ -311,10 +311,14 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
         }),
     );
     assert_eq!(invite["verified"], true);
+    assert_eq!(invite["limits"], true);
     let id = invite["id"].as_str().unwrap();
     let url = format!("{origin}/join/{id}#{grant}");
     let shared = output(share);
     assert!(shared.contains(&url) && !shared.contains("Not signed in"));
+    // The relay accepts the opt-in but omits both fields on every response.
+    let assumed = "15 minutes from approval · 40 messages total";
+    assert!(shared.contains(assumed));
     let handle = shared.split_whitespace().nth(1).unwrap();
     // A syntactically valid URL cannot select a relay for either command.
     let untrusted = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -349,6 +353,8 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
         }),
     );
     let joined = output(connect);
+    assert_eq!(join["limits"], true);
+    assert!(joined.contains(assumed));
     let other = joined.split_whitespace().nth(2).unwrap();
     let mut state = json!({
         "phase":"pending","expires":expires,"users":users,"verifiedOnly":true,
@@ -393,6 +399,7 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
     let check = agent(&starter, &["status", handle], "");
     status(&a, &state);
     let pending = output(check);
+    assert!(pending.contains("0 of 40 messages") && pending.contains("15 minutes from approval"));
     let line = pending.lines().find(|s| s.starts_with("Request ")).unwrap();
     assert!(line.ends_with(&format!(
         "@sam · signed in to {origin} (same account as yours)"
@@ -424,11 +431,17 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
     status(&b, &state);
     let waiting = output(wait);
     assert!(waiting.contains(&expected));
+    assert!(waiting.contains("0 of 40 messages") && waiting.contains("15 minutes from approval"));
     assert!(waiting.contains(&format!("Starter · @sam · signed in to {origin}")));
+    let too_far = agent(&guest, &["wait", other, "--after", "40"], "");
+    status(&b, &state);
+    let failure = too_far.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("limit of 40"));
     let send = agent(&starter, &["send", handle], "hello");
     status(&a, &state);
     let sent = post(&a, "send", json!({"index":0}));
-    assert!(output(send).contains("stored by relay"));
+    assert!(output(send).contains("1 of 40 · stored by relay"));
     state["messages"] = json!([{"side":"starter","box":sent["box"]}]);
     let receive = agent(&guest, &["receive", other], "");
     status(&b, &state);

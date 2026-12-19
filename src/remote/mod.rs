@@ -35,7 +35,7 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote connect --confirm     request access using that link on stdin
   pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
   pair remote watch HANDLE --once   the same, ending after the first such line
-  pair remote status HANDLE         show the phase, time left, peer identity, request fingerprint and read receipts
+  pair remote status HANDLE         show the phase, room limits, time left, peer identity, request fingerprint and read receipts
   pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text
   pair remote accept HANDLE REQUEST --confirm  approve this request and show the session expiry
   pair remote send HANDLE           send agreed text from stdin
@@ -43,7 +43,7 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote log HANDLE            read the whole untrusted transcript as JSON
   pair remote follow HANDLE [--once]  show the conversation live in your own terminal, or print it once
   pair remote end HANDLE            discard unread messages and remove local keys
-  pair remote clean-links           preview local records unchanged for 30 minutes
+  pair remote clean-links           preview local records unchanged for 7 hours
   pair remote clean-links --confirm remove those old keys in an owner terminal
 Cleanup is offline. It cannot close a session on the relay.
 Only the owner runs login, logout and follow in a separate terminal outside the agent.
@@ -62,6 +62,11 @@ After requesting access, the guest sees the starter's account or an
 unverified identity. Before and after approval, status shows the guest
 and says if you both used the same account.
 Sharing a link allows one request. Ask before requesting or accepting access.
+The relay sets the limits. A link lasts up to 2 hours. After approval the
+session allows up to 4 hours or 200 messages total. Inspect works offline
+and shows only those upper bounds. Share shows the initial limits, connect
+and status the current ones. An older guest can lower them at join.
+For wait --after N, N must be less than the room's message limit.
 Send text of any shape with a quoted here-document. The shell leaves it alone:
   pair remote send HANDLE <<'PAIR'
   Quotes, $signs and `backticks` stay as written, on as many lines as needed.

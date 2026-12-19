@@ -211,6 +211,7 @@ impl Api {
     ) -> std::result::Result<T, RelayError> {
         let uri = format!("{}/v2/{path}", self.origin);
         let auth = format!("Bearer {token}");
+        let is_status = body.is_none();
         let response = if let Some(data) = body {
             let mut post = self
                 .agent
@@ -242,17 +243,30 @@ impl Api {
             500..=599 => return Err(RelayError::Unavailable),
             _ => return Err(RelayError::Invalid),
         }
-        read(response)
+        if is_status {
+            // Status contains the whole room. Allow 6 KiB per encoded
+            // envelope plus room metadata, keeping other responses small.
+            read_bounded(response, (super::MAX_MESSAGES as u64 * 6 + 64) * 1024)
+        } else {
+            read(response)
+        }
     }
 }
 
 pub(super) fn read<T: DeserializeOwned>(
+    response: Response<Body>,
+) -> std::result::Result<T, RelayError> {
+    read_bounded(response, 256 * 1024)
+}
+
+fn read_bounded<T: DeserializeOwned>(
     mut response: Response<Body>,
+    limit: u64,
 ) -> std::result::Result<T, RelayError> {
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(256 * 1024)
+        .limit(limit)
         .read_to_vec()
         .map_err(|_| RelayError::Invalid)?;
     serde_json::from_slice(&bytes).map_err(|_| RelayError::Invalid)

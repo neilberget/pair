@@ -14,7 +14,6 @@ const BAD_PROOF: &str = "Pair link key confirmation failed";
 const BAD_BOX: &str = "invalid or unauthenticated Pair link message";
 const MAX_TEXT: usize = 4096;
 const HEADER: usize = aead::NONCE_LEN + 16; // 96-bit IV followed by the GCM tag
-const MESSAGES: usize = 40;
 
 fn random(bytes: &mut [u8]) -> Result {
     SystemRandom::new()
@@ -158,7 +157,7 @@ impl Channel {
     }
 
     fn message(&self, side: &str, index: usize) -> Result<(aead::LessSafeKey, aead::Aad<Vec<u8>>)> {
-        if index >= MESSAGES {
+        if index >= super::MAX_MESSAGES {
             return Err(BAD_BOX.into());
         }
         let info = [b"message/".as_slice(), role(side)?.as_bytes()];
@@ -358,16 +357,17 @@ mod tests {
         guest.verify("starter", &starter.proof().unwrap()).unwrap();
         starter.verify("guest", &guest.proof().unwrap()).unwrap();
         let text = "é".repeat(2048);
-        let encrypted = starter.seal(39, &text).unwrap();
-        assert_eq!(guest.open("starter", 39, &encrypted).unwrap(), text);
-        assert_ne!(starter.seal(39, &text).unwrap(), encrypted);
-        assert!(starter.seal(40, &text).is_err());
+        let encrypted = starter.seal(199, &text).unwrap();
+        assert_eq!(guest.open("starter", 199, &encrypted).unwrap(), text);
+        assert_ne!(starter.seal(199, &text).unwrap(), encrypted);
+        assert!(starter.seal(200, &text).is_err());
+        assert!(guest.open("starter", 200, &encrypted).is_err());
         assert!(starter.seal(1, &(text + "a")).is_err());
         assert!(starter.seal(1, " ").is_err());
         for bytes in [HEADER, HEADER + MAX_TEXT + 1] {
             assert!(
                 guest
-                    .open("starter", 39, &B64.encode(vec![0; bytes]))
+                    .open("starter", 199, &B64.encode(vec![0; bytes]))
                     .is_err()
             );
         }

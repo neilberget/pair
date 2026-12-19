@@ -880,6 +880,8 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         assert!(guest.contains("request access as @name"));
         assert!(guest.contains("If signed out, ask to request access as an unverified Guest"));
         assert!(guest.contains("sender's identity after you request access"));
+        assert!(guest.contains("up to 4 hours or 200 messages"));
+        assert!(guest.contains("exact session duration and message limit"));
     }
     let codex = w.read(".codex/rules/pair.rules");
     assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
@@ -1225,6 +1227,8 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     assert!(help.contains("ask the starter to close that link"));
     assert!(help.contains("check pair remote log HANDLE. Do not resend."));
     assert!(help.contains("clean-links --confirm"));
+    assert!(help.contains("unchanged for 7 hours"));
+    assert!(help.contains("up to 4 hours or 200 messages"));
     assert!(help.contains("pair remote follow HANDLE [--once]"));
 }
 
@@ -1308,6 +1312,8 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     assert!(success && out.contains("checked offline"));
     assert!(out.contains("Not signed in. You would join as an unverified Guest."));
     assert!(out.contains("Request access as Guest?"));
+    assert!(out.contains("Text only, up to 4 hours or 200 messages — exact limits shown after requesting"));
+    assert!(!out.contains("15 minutes or 40 messages"));
     assert!(out.contains("sender's identity after you request access"));
     assert!(!out.contains("The link and sender are unverified"));
     // The link's page names the version its relay expects. This is what to compare it with.

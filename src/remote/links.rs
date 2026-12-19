@@ -33,7 +33,11 @@ const CONSENT: &str = "ask your own user first. Access requires an explicit --co
 const NO_PROFILE: &str = "this computer can join a remote session. Starting needs a starter profile from whoever runs the relay, saved as ~/.config/pair/links.json, or a sign-in with pair remote login in your own terminal";
 const CLOCK: &str = "link time differs from the relay. Check your device clock before trying again";
 const USAGE: &str = "invalid link command. See pair remote --help";
-const LIMIT: usize = 40;
+// Hard bounds shared with the link relay. An individual room can be smaller.
+const MAX_MESSAGES: usize = 200;
+const MAX_LINK_MS: u64 = 2 * 3_600_000;
+const MAX_SESSION_MS: u64 = 4 * 3_600_000;
+const CLOCK_SLACK_MS: u64 = 60_000;
 // What `wait` and `receive` exit with when nothing came in time. 1 is an error
 // and 2 bad usage.
 const TIMED_OUT: i32 = 3;
@@ -54,10 +58,11 @@ fn now() -> u64 {
 // agent session or a connection to the relay to remove abandoned keys.
 pub(super) fn clean(remove: bool) -> Result {
     let count = local::stale(remove)?;
+    let records = if count == 1 { "record" } else { "records" };
     if remove {
-        out!("Removed {count} old local link records. No relay contact.");
+        out!("Removed {count} old local link {records}. No relay contact.");
     } else {
-        out!("{count} local link records unchanged for at least 30 minutes. Nothing removed.");
+        out!("{count} local link {records} unchanged for at least 7 hours. Nothing removed.");
         if count > 0 {
             out!(
                 "Check your clock, then use pair remote clean-links --confirm to remove old keys."
@@ -288,12 +293,68 @@ fn host(origin: &str) -> &str {
     origin.strip_prefix("https://").unwrap_or(origin)
 }
 
+// A guest with an older client can lower the limits at join. Always use
+// the current status for decisions, never the starter's original offer.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Limits {
+    session_ttl_ms: u64,
+    max_messages: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        // Relays predating the opt-in omit these fields.
+        Self {
+            session_ttl_ms: 15 * 60_000,
+            max_messages: 40,
+        }
+    }
+}
+
+impl Limits {
+    fn validate(&self) -> Result {
+        check(
+            (60_000..=MAX_SESSION_MS).contains(&self.session_ttl_ms)
+                && (1..=MAX_MESSAGES).contains(&self.max_messages),
+        )
+    }
+
+    // The duration the user agrees to must be exact, even for partial minutes.
+    fn duration(&self) -> String {
+        let ms = self.session_ttl_ms;
+        if ms == 60_000 {
+            "1 minute".into()
+        } else if ms.is_multiple_of(60_000) {
+            format!("{} minutes", ms / 60_000)
+        } else {
+            format!("{} seconds", ms as f64 / 1000.)
+        }
+    }
+
+    fn messages(&self) -> String {
+        let n = self.max_messages;
+        let unit = if n == 1 { "message" } else { "messages" };
+        format!("{n} {unit}")
+    }
+
+    fn show(&self) {
+        out!(
+            "Session limits · {} from approval · {} total",
+            self.duration(),
+            self.messages()
+        );
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Issued {
     token: String,
     phase: String,
     expires: u64,
+    #[serde(flatten)]
+    limits: Limits,
     grant: Option<String>,
     #[serde(default)]
     users: Users,
@@ -304,7 +365,9 @@ struct Issued {
 impl Issued {
     fn url(&self, origin: &str, public: &str, link: Option<&str>) -> Result<String> {
         let time = now();
-        if self.expires <= time || (link.is_none() && self.expires - time > 660_000) {
+        if self.expires <= time
+            || (link.is_none() && self.expires - time > MAX_LINK_MS + CLOCK_SLACK_MS)
+        {
             return Err(CLOCK.into());
         }
         if let Some(url) = link {
@@ -343,6 +406,8 @@ struct Receipts {
 struct Status {
     phase: String,
     expires: u64,
+    #[serde(flatten)]
+    limits: Limits,
     #[serde(default)]
     users: Users,
     #[serde(default)]
@@ -394,7 +459,7 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
             GUEST,
             format!("{id}/join"),
             grant,
-            json!({"name":ALIAS, "key":public, "proof":channel.proof()?}),
+            json!({"name":ALIAS, "key":public, "proof":channel.proof()?, "limits":true}),
             Some(guest),
         )
     } else {
@@ -428,7 +493,7 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
         if let Some(old) = old {
             close(old)?;
         }
-        let mut body = json!({"id":public});
+        let mut body = json!({"id":public, "limits":true});
         if verified_only {
             body["verified"] = json!(true);
         }
@@ -467,6 +532,7 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
         };
         let validate = || {
             issued.users.validate()?;
+            issued.limits.validate()?;
             let mine = if side == STARTER {
                 if verified_only && !issued.verified_only {
                     return Err(
@@ -502,14 +568,14 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
             active: 0,
         };
         file.save(&s).inspect_err(|_| withdraw(&s.token))?;
-        Ok((s, expires, issued.users))
+        Ok((s, expires, issued.users, issued.limits))
     })();
     match result {
         Err(e) => {
             file.remove()?;
             Err(e)
         }
-        Ok((s, expires, users)) => {
+        Ok((s, expires, users, limits)) => {
             drop(file);
             let left = minutes(expires.saturating_sub(now()));
             if side == STARTER {
@@ -526,6 +592,7 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
                     "Shared {handle}{account}{only} · one request · expires at {}, in {left}",
                     clock(expires)
                 );
+                limits.show();
                 if login.is_none() {
                     out!("Not signed in. The guest will see an unverified starter.");
                 }
@@ -545,6 +612,7 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
             } else {
                 out!("pending · {handle} · waiting for starter approval. Do not join again.");
                 out!("{}", users.starter_line(&api.origin));
+                limits.show();
                 out!(
                     "The starter has until {}, {left} from now, to approve. Check with pair remote wait {handle}",
                     clock(expires)
@@ -571,7 +639,8 @@ impl Session {
         if state.expires <= now() {
             return Err(CLOCK.into());
         }
-        check(state.messages.len() <= LIMIT)?;
+        state.limits.validate()?;
+        check(state.messages.len() <= state.limits.max_messages)?;
         let mut verified = Verified {
             request: None,
             pipe: None,
@@ -730,12 +799,20 @@ fn acknowledge(api: &Api, id: &str, token: &str, pipe: Option<&Channel>, seen: &
     }
 }
 
+// Recompute on each status: approval replaces the link's expiry with the
+// session's. Cap the duration before adding an external timestamp to Instant.
+fn poll_until(expires: u64, cap: Instant) -> Instant {
+    let at = Instant::now();
+    let left = Duration::from_millis(expires.saturating_sub(now()));
+    at + left.min(cap.saturating_duration_since(at))
+}
+
 /// One watcher for a whole session: the join request, each batch of new
 /// messages and the end, as fixed lines. With `once` it ends after the first
 /// of them, for an agent that is woken by a command that ends.
 fn watch(handle: &str, once: bool) -> Result {
     let owner = identity()?;
-    let Held { file, origin, .. } = held(handle, &owner)?;
+    let Held { file, origin, s, .. } = held(handle, &owner)?;
     let Some(_only) = file.watcher()? else {
         // Not on standard output: for some agents every line there is news.
         eprintln!("pair: already watching {handle}. That watch keeps running");
@@ -743,7 +820,16 @@ fn watch(handle: &str, once: bool) -> Result {
     };
     drop(file);
     let api = Api::new(origin);
-    let started = Instant::now();
+    // Before the first status, a restarted watch may already be in a session.
+    let latest =
+        Instant::now() + Duration::from_millis(MAX_LINK_MS + MAX_SESSION_MS + CLOCK_SLACK_MS);
+    let link_expires = deadline(parse_link(&s.url)?.2)?;
+    let mut until = if s.side == STARTER && s.approved.is_none() {
+        poll_until(link_expires, latest)
+    } else {
+        poll_until(link_expires + MAX_SESSION_MS, latest)
+    };
+    drop(s);
     let mut backoff = Duration::from_secs(1);
     let mut retries = [1, 2, 4].into_iter();
     loop {
@@ -758,8 +844,6 @@ fn watch(handle: &str, once: bool) -> Result {
         if once && !messages && s.notified {
             return Ok(());
         }
-        // An invitation lasts ten minutes and a session fifteen more.
-        let until = started + Duration::from_secs(if once && !messages { 600 } else { 1560 });
         // A temporary failure should not silently end the only watcher.
         // Back off with the local record unlocked.
         let state: Status = match api.call(&id, &s.token, None) {
@@ -783,6 +867,7 @@ fn watch(handle: &str, once: bool) -> Result {
         backoff = Duration::from_secs(1);
         let before = (s.seen.len(), s.read);
         let verified = s.verify(&id, &state)?;
+        until = poll_until(state.expires, latest);
         let count = verified.log.len();
         if before != (s.seen.len(), s.read) {
             file.save(&s)?;
@@ -857,10 +942,11 @@ fn watch(handle: &str, once: bool) -> Result {
         } else {
             drop(file);
         }
-        if Instant::now() >= until {
+        if Instant::now() >= latest {
             return Ok(());
         }
-        sleep(Duration::from_secs(2));
+        // Poll once more at expiry for a closure notice or a late approval.
+        sleep(Duration::from_secs(2).min(until.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -884,7 +970,9 @@ fn close(Held { file, s, id, origin }: Held) -> Result {
 fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
     let mut relay = None;
-    let until = Instant::now() + Duration::from_secs(30);
+    // The per-command timeout is independent of the room's lifetime.
+    let timeout = Instant::now() + Duration::from_secs(30);
+    let mut until = timeout;
     let mut backoff = Duration::from_secs(1);
     loop {
         let Held { file, mut s, id, origin } = held(handle, &owner)?;
@@ -909,20 +997,27 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
         let before = (s.seen.len(), s.read);
         let verified = s.verify(&id, &state)?;
         let count = verified.log.len();
+        let limit = state.limits.max_messages;
         let mut changed = before != (s.seen.len(), s.read);
         let mut timed_out = false;
         if waits {
+            until = poll_until(state.expires, timeout);
             let ready = match action {
+                Action::Wait(Some(n)) if n >= limit => {
+                    return Err(format!(
+                        "--after must be less than this room's limit of {limit}"
+                    ));
+                }
                 // A message of our own after the N seen is not what we wait for.
                 Action::Wait(Some(n)) => verified.log.iter().skip(n).any(theirs(&s.side)),
                 Action::Wait(None) => verified.request.is_some() || state.phase == "connected",
                 _ => verified.log.iter().skip(s.shown).any(theirs(&s.side)),
             };
-            if !ready && Instant::now() < until {
+            if !ready && Instant::now() < timeout {
                 // While this session waits for text, the answer to its own
                 // command is the notice.
                 if !matches!(action, Action::Wait(None)) && s.waiting < now() {
-                    s.waiting = now() + 31_000;
+                    s.waiting = (now() + 31_000).min(state.expires);
                     changed = true;
                 }
                 if changed {
@@ -930,7 +1025,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 }
                 // Don't keep the session locked while the user decides.
                 drop(file);
-                sleep(Duration::from_secs(1));
+                sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
                 continue;
             }
             timed_out = !ready;
@@ -976,7 +1071,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 notice::again(handle);
             }
             Action::Status | Action::Wait(_) | Action::Receive => {
-                out!("{} · {handle} · {count} of {LIMIT} messages", state.phase);
+                out!(
+                    "{} · {handle} · {count} of {}",
+                    state.phase,
+                    state.limits.messages()
+                );
+                out!("Session duration · {} from approval", state.limits.duration());
                 let left = state.expires.saturating_sub(now()).div_ceil(1000);
                 let at = clock(state.expires);
                 if state.phase == "open" {
@@ -1021,6 +1121,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 let expires = result["expires"].as_u64().ok_or(INVALID)?;
                 out!("connected · {handle}");
                 out!("Session active until {}", clock(expires));
+                state.limits.show();
                 if notice::instructions(handle, false, file.watched()).is_err() {
                     out!("No background notice available. Use pair remote receive {handle}");
                 }
@@ -1043,7 +1144,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 if state.phase != "connected" {
                     return Err("both users must approve before sending".into());
                 }
-                if count >= LIMIT {
+                if count >= limit {
                     return Err("link message limit reached".into());
                 }
                 let encrypted = verified.pipe.ok_or(INVALID)?.seal(count, text)?;
@@ -1073,7 +1174,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 file.save(&s)
                     .map_err(|_| "sent but could not save the receipt. Do not resend")?;
                 out!(
-                    "sent · {} of {LIMIT} · stored by relay. Leave open until read. pair remote status {handle} says when the other agent was shown it.",
+                    "sent · {} of {limit} · stored by relay. Leave open until read. pair remote status {handle} says when the other agent was shown it.",
                     count + 1
                 );
             }
@@ -1139,7 +1240,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
                     ALIAS.into()
                 };
                 out!(
-                    "Request access as {name}? Text only, 15 minutes or 40 messages. Ask before connecting."
+                    "Request access as {name}? Text only, up to 4 hours or 200 messages — exact limits shown after requesting. Ask before connecting."
                 );
                 Ok(())
             } else {
@@ -1158,7 +1259,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             let n = n
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n < LIMIT)
+                .filter(|n| *n < MAX_MESSAGES)
                 .ok_or(USAGE)?;
             existing(id, Action::Wait(Some(n)))
         }
@@ -1209,23 +1310,63 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_link_with_an_impossible_lifetime_points_to_the_clock() {
-        for expires in [now() - 1000, now() + 720_000] {
+    fn fresh_links_allow_two_hours_and_a_minute_of_clock_skew() {
+        let url = |expires| {
             let issued = Issued {
                 phase: "open".into(),
                 token: String::new(),
                 expires,
+                limits: Limits::default(),
                 verified_only: false,
                 users: Users::default(),
                 grant: Some(format!("{expires}.{}", "A".repeat(43))),
             };
-            assert_eq!(
-                issued
-                    .url("https://pair.example", "public", None)
-                    .unwrap_err(),
-                CLOCK
-            );
+            issued.url("https://pair.example", "public", None)
+        };
+        assert!(url(now() + 7_260_000).is_ok());
+        assert_eq!(url(now() + 7_261_000).unwrap_err(), CLOCK);
+        assert_eq!(url(now() - 1000).unwrap_err(), CLOCK);
+    }
+
+    #[test]
+    fn limits_default_only_when_absent_and_preserve_exact_durations() {
+        for (fields, duration, messages) in [
+            (json!({}), "15 minutes", 40),
+            (json!({"maxMessages":1}), "15 minutes", 1),
+            (json!({"sessionTtlMs":60_000}), "1 minute", 40),
+            (json!({"sessionTtlMs":90_001}), "90.001 seconds", 40),
+            (json!({"sessionTtlMs":9_000_000}), "150 minutes", 40),
+            (json!({"sessionTtlMs":14_400_000,"maxMessages":200}), "240 minutes", 200),
+        ] {
+            let limits: Limits = serde_json::from_value(fields).unwrap();
+            limits.validate().unwrap();
+            assert_eq!(limits.duration(), duration);
+            assert_eq!(limits.max_messages, messages);
         }
+        for fields in [
+            json!({"maxMessages":0}), json!({"maxMessages":201}),
+            json!({"sessionTtlMs":59_999}), json!({"sessionTtlMs":14_400_001}),
+        ] {
+            assert!(serde_json::from_value::<Limits>(fields).unwrap().validate().is_err());
+        }
+        for bad in [json!(null), json!(-1), json!(1.5), json!("40")] {
+            assert!(serde_json::from_value::<Limits>(json!({"maxMessages":bad})).is_err());
+            assert!(serde_json::from_value::<Limits>(json!({"sessionTtlMs":bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn polling_tracks_a_new_expiry_without_extending_the_command_timeout() {
+        let start = Instant::now();
+        let cap = start + Duration::from_secs(7 * 3600);
+        let pending = poll_until(now() + 7_200_000, cap);
+        let connected = poll_until(now() + 14_400_000, cap);
+        assert!(pending > start + Duration::from_secs(7100));
+        assert!(connected > pending + Duration::from_secs(7100));
+        assert!(connected < cap);
+        let timeout = start + Duration::from_secs(30);
+        assert_eq!(poll_until(u64::MAX, timeout), timeout);
+        assert!(poll_until(now() - 1, timeout) <= Instant::now());
     }
 
     #[test]
@@ -1292,6 +1433,7 @@ mod tests {
             phase: "connected".into(),
             guest: Some(guest),
             expires: now() + 300000,
+            limits: Limits::default(),
             guest_proof: Some(b.proof().unwrap()),
             starter_proof: Some(a.proof().unwrap()),
             messages: vec![
@@ -1362,6 +1504,7 @@ mod tests {
             phase: "pending".into(),
             guest: Some(guest()),
             expires: now() + 300000,
+            limits: Limits::default(),
             guest_proof: Some(b.proof().unwrap()),
             starter_proof: None,
             messages: vec![],
@@ -1390,6 +1533,14 @@ mod tests {
         });
         let log = session.verify(&id, &state).unwrap().log;
         assert_eq!(log[0]["text"], "first");
+        state.limits.max_messages = 1;
+        state.messages.push(Envelope {
+            side: GUEST.into(),
+            ciphertext: b.seal(1, "over the room limit").unwrap(),
+        });
+        assert!(session.verify(&id, &state).is_err());
+        assert_eq!(session.seen.len(), 1);
+        state.messages.pop();
         state.messages[0].ciphertext = b.seal(0, "rewritten").unwrap();
         assert!(session.verify(&id, &state).is_err());
         state.messages.clear();

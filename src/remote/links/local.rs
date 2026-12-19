@@ -30,8 +30,8 @@ const SAVE: &str = "could not save the private link record";
 const REMOVE: &str = "could not remove the private link record";
 const LIMIT: usize = 64 * 1024;
 const LINKS: [&CStr; 4] = [c".local", c"state", c"pair", c"links"];
-// A room lives at most 25 minutes. Nothing uses a record left alone this long.
-const ABANDONED: Duration = Duration::from_secs(30 * 60);
+// Allow for a two-hour link followed by a four-hour session, plus margin.
+const ABANDONED: Duration = Duration::from_secs(7 * 60 * 60);
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
@@ -437,7 +437,7 @@ impl Record {
     }
 }
 
-/// Counts the link records nobody has touched for 30 minutes, and removes them
+/// Counts the link records nobody has touched for 7 hours, and removes them
 /// when asked. A record, its scratch copy and its watcher's lock count as one. Anything that is not
 /// exactly ours, or that may still be in use, is left alone and not counted.
 pub(super) fn stale(remove: bool) -> Result<usize> {
@@ -577,6 +577,8 @@ mod tests {
     fn mode(path: &Path, permissions: u32) {
         fs::set_permissions(path, Permissions::from_mode(permissions)).unwrap();
     }
+
+    const OLD_MINUTES: u64 = ABANDONED.as_secs() / 60 + 1;
 
     fn age(path: &Path, minutes: u64) {
         let at = SystemTime::now() - Duration::from_secs(minutes * 60);
@@ -759,7 +761,7 @@ mod tests {
         drop(r);
         let dir = home.path().parent().unwrap().to_path_buf();
         for file in dir.read_dir().unwrap() {
-            age(&file.unwrap().path(), 31);
+            age(&file.unwrap().path(), OLD_MINUTES);
         }
         assert_eq!(stale_at(&home.0, true).unwrap(), 0);
         let r = home.record(false).unwrap();
@@ -782,7 +784,7 @@ mod tests {
         fs::write(&lock, b"").unwrap();
         mode(&lock, 0o600);
         assert_eq!(stale_at(&home.0, true).unwrap(), 0);
-        age(&lock, 31);
+        age(&lock, OLD_MINUTES);
         assert_eq!(stale_at(&home.0, true).unwrap(), 1);
         assert_eq!(dir.read_dir().unwrap().count(), 0);
     }
@@ -885,7 +887,7 @@ mod tests {
         };
         let old = |n: u8| {
             drop(reserve(n));
-            age(&record(n), 31);
+            age(&record(n), OLD_MINUTES);
         };
         let list = || {
             let names = dir.read_dir().unwrap().map(|entry| entry.unwrap().path());
@@ -895,29 +897,29 @@ mod tests {
         // Abandoned: a record with a killed writer's copy, a reservation that
         // was never filled, and a copy whose record is gone.
         reserve(1).save(&"keys").unwrap();
-        age(&record(1), 31);
-        write(&scratch(1), 31);
+        age(&record(1), OLD_MINUTES);
+        write(&scratch(1), OLD_MINUTES);
         old(2);
-        write(&scratch(3), 31);
+        write(&scratch(3), OLD_MINUTES);
         let abandoned = BTreeSet::from([record(1), scratch(1), record(2), scratch(3)]);
 
         // Fresh, or old with any recent activity.
         drop(reserve(4));
-        age(&record(4), 29);
+        age(&record(4), 6 * 60);
         old(5);
         write(&scratch(5), 1);
-        write(&scratch(6), 29);
+        write(&scratch(6), 6 * 60);
         reserve(13).save(&"live").unwrap();
-        write(&scratch(13), 31);
+        write(&scratch(13), OLD_MINUTES);
         // In use.
         let busy = reserve(7);
-        age(&record(7), 31);
+        age(&record(7), OLD_MINUTES);
         // Not exactly a private record of ours.
         let other = home.0.join("other");
-        write(&other, 31);
+        write(&other, OLD_MINUTES);
         old(8);
         fs::hard_link(record(8), home.0.join("second")).unwrap();
-        write(&record(9), 31);
+        write(&record(9), OLD_MINUTES);
         mode(&record(9), 0o644);
         symlink(&other, record(10)).unwrap();
         old(11);
@@ -932,7 +934,7 @@ mod tests {
             "l000000000000000e.json.tmp",
             ".l000000000000000f.json",
         ] {
-            write(&dir.join(name), 31);
+            write(&dir.join(name), OLD_MINUTES);
         }
 
         let before = list();

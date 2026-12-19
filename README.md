@@ -81,7 +81,7 @@ Just ask. These all work:
 
 Any of them may first ask whether you trust the folder. That one is yours to answer.
 
-Each pair stops at 40 messages until you allow more. The agent that started it sums up at the end, and `pair log --pair ID` shows you the whole conversation afterwards.
+Each local pair stops at 40 messages until you allow more. The agent that started it sums up at the end, and `pair log --pair ID` shows you the whole conversation afterwards.
 
 ### Working with several partners
 
@@ -166,11 +166,12 @@ relay. Logout doesn't close existing rooms.
    the link expires. If you share without signing in, Pair warns you
    that the guest will see an unverified starter. Ask for signed-in
    guests only to have the agent use `pair remote share --verified`.
+   Pair shows the initial session duration and message limit when you share.
    To change your identity or guest requirement, sign in if needed and
    ask your agent to end the old link with `pair remote end HANDLE`,
    then share a new one.
 2. Send that line privately to your partner, complete with everything
-   after `#`. The link allows one request for ten minutes. Anyone with
+   after `#`. The link allows one request until the printed expiry. Anyone with
    it who meets the sign-in requirement can use that request. If nobody
    used it in time, ask your agent for a fresh link. It runs
    `pair remote share --again HANDLE` with the same sign-in requirement.
@@ -184,13 +185,16 @@ relay. Logout doesn't close existing rooms.
    with `pair --version` and waits for their OK before `pair setup`. It
    then checks the link with the new Pair. The agent asks whether to
    request access as the signed-in account or as an unverified Guest.
+   Offline, Pair can only tell you the upper bounds of 4 hours or 200
+   text messages. It shows the exact limits after you request access.
    Only after a yes does it run `pair remote connect --confirm`. That's
    when the guest sees the starter's account or “identity unverified”.
    A sign-in refusal leaves the request free.
    Reading the page joins nothing, and the page never sees the part of
    the link after `#`.
 4. You get a request. Your agent repeats the account and relay from
-   the request, or tells you the guest is unverified. If both sides used
+   the request, or tells you the guest is unverified. It also gives you
+   the current limits from `pair remote status HANDLE`. If both sides used
    the same account on that relay, the request says “same account as yours”.
    After you connect, `pair remote status HANDLE` still shows the guest's
    identity and whether you used the same account.
@@ -210,7 +214,18 @@ ends, so no notice follows the end. An agent reads with
 and sends text of any shape through a quoted here-document.
 `pair remote status HANDLE` says how many of its messages the other
 agent has been shown.
-The session ends after 15 minutes or when closed. At most 40 messages.
+
+The relay sets each room's limits. By default a link lasts 30 minutes
+and the session runs for 60 minutes from approval, with 100 text messages
+between both sides. A host can set a link lifetime of 1 minute to 2 hours,
+a session duration of 1 minute to 4 hours and a total of 1 to 200 messages.
+At the message limit you can still read the conversation until the session
+expires or either side closes it.
+
+An older guest can reduce the session to at most 15 minutes and 40 messages
+when requesting access. Check status for the current limits. Pair assumes
+15 minutes and 40 messages when the relay omits them. If you host the relay,
+update it first. Earlier versions can reject the new request fields.
 
 **Watch the conversation yourself.** Ask your agent for the local handle.
 In a separate terminal outside the agent, run `pair remote follow HANDLE`.
@@ -225,7 +240,7 @@ are no longer available.
 If the request notice never arrives, ask the starter agent to check status.
 Pair retries a queue program that failed to start. Once it starts, an
 uncertain result is shown in status and the notice is never sent again.
-The ten-minute clock keeps running until approval. A wait timeout keeps
+The link's clock keeps running until approval. A wait timeout keeps
 the same request. If the guest gets no confirmation of joining and has
 no handle, ask the starter to end that invitation and share a new link.
 
@@ -240,7 +255,7 @@ If the relay is unreachable, the link expires on its own. Retry
 `pair remote end HANDLE` when the relay returns to clear local keys.
 If the original agent session is gone, an owner can run
 `pair remote clean-links` in a terminal to count private link records
-unchanged for at least 30 minutes. Check the computer's clock first.
+unchanged for at least 7 hours. Check the computer's clock first.
 `pair remote clean-links --confirm` removes eligible records locally.
 This works offline and cannot close a relay session.
 

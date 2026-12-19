@@ -93,7 +93,8 @@ fn only_an_owner_terminal_can_clean_old_links_even_without_the_original_profile(
     let path = dir.join("l0123456789abcdef.json");
     let file = File::create(&path).unwrap();
     file.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
-    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(1900)).unwrap();
+    let ago = |hours: u64| std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+    file.set_modified(ago(6)).unwrap();
     drop(file);
     let config = w.home.join(".config/pair");
     fs::create_dir_all(&config).unwrap();
@@ -106,9 +107,14 @@ fn only_an_owner_terminal_can_clean_old_links_even_without_the_original_profile(
     assert!(!invoke(CLAUDE, &confirm).status.success());
     assert_ne!(w.run(PLAIN, &confirm).code, 0);
     assert!(!invoke(PLAIN, &["remote", "clean-links", "--all"]).status.success());
+    // A two-hour invitation can be followed by a four-hour session.
+    let recent = invoke(PLAIN, &confirm);
+    assert!(recent.status.success());
+    assert!(String::from_utf8(recent.stdout).unwrap().contains("Removed 0"));
+    File::open(&path).unwrap().set_modified(ago(7)).unwrap();
     let preview = invoke(PLAIN, &["remote", "clean-links"]);
     assert!(preview.status.success());
-    assert!(String::from_utf8(preview.stdout).unwrap().starts_with("1 local link"));
+    assert!(String::from_utf8(preview.stdout).unwrap().starts_with("1 local link record unchanged for at least 7 hours"));
     assert!(path.exists());
     let cleaned = invoke(PLAIN, &confirm);
     assert!(cleaned.status.success());
@@ -646,3 +652,7 @@ mod login;
 #[cfg(all(debug_assertions, feature = "link-local-tests"))]
 #[path = "follow.rs"]
 mod follow;
+
+#[cfg(all(debug_assertions, feature = "link-local-tests"))]
+#[path = "limits.rs"]
+mod limits;
