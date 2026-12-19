@@ -53,6 +53,10 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   assert.doesNotMatch(join, /pair remote inspect/)
   assert.match(join, /request access as @name.*If signed out, .*as an unverified Guest/)
   assert.match(join, /sender's identity after you request access/)
+  // What an older Pair tells its user, and the most any room is given.
+  assert.match(join, /ends after 15 minutes or 40 messages unless Pair itself states other limits.*never more than 4 hours or 200 messages/)
+  assert.match(join, /one request for a limited time, 2 hours at most\. The offline check says when/)
+  assert.doesNotMatch(text + html, /ten minutes/)
   assert.match(join, /Ask your user once.*\n.*After a yes, .*pair remote connect --confirm/)
   assert.ok(join.includes('pair remote end HANDLE'))
   // The only addresses are the project and the installer of the release this checkout builds.

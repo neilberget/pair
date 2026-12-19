@@ -1,12 +1,13 @@
 // The relay as a module. worker.mjs deploys it by itself. A host Worker can
 // mount it instead: it exports a subclass of PairRoom bound as ROOMS, passes
 // requests to relay() and ends a room with closeRoom(). It can also say whose
-// sign-in token a caller holds. README.md has all of it.
+// sign-in token a caller holds, and how long and how much a new room may
+// run. README.md has all of it.
 // Never serve code, return a private key, or log a URL, header or message.
 import { DurableObject } from 'cloudflare:workers'
 import { common, here, readBody, refuse } from './http.mjs'
 import { preview } from './landing.mjs'
-import { createRegistry, key } from './registry.mjs'
+import { createRegistry, key, most } from './registry.mjs'
 import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './grants.mjs'
 
 const first = links => links.entries().next().value ?? []
@@ -34,7 +35,11 @@ function describe(room, before, after, { action, done, subject, actor }, at) {
   const messages = (after.messages ?? prior?.messages ?? []).length
   // Names the host itself vouched for. A room where nobody signed in has none.
   const users = after.users ?? prior?.users
-  const event = { room, at, phase: after.phase, was: prior?.phase ?? null, messages, ...(users && { users }) }
+  // An ended room has forgotten its limit, so that comes from the room it was.
+  const maxMessages = most(after.phase === 'ended' && prior ? prior : after)
+  const event = {
+    room, at, phase: after.phase, was: prior?.phase ?? null, messages, maxMessages, ...(users && { users }),
+  }
   if (after.phase === 'ended') {
     if (!prior) return null
     const by = !done ? 'expiry' : action === 'close' ? 'host' : actor
@@ -57,7 +62,8 @@ export class PairRoom extends DurableObject {
 
   // `subject` and `actor` only label the event. Neither is checked or stored.
   // `user` is a name the host vouched for in relay(). The room keeps it.
-  async perform({ action, id, body, authorization, subject, actor, user }) {
+  // `limits` is what the host allows a new room, and the registry checks it.
+  async perform({ action, id, body, authorization, subject, actor, user, limits }) {
     const storage = this.ctx.storage
     const links = storage.kv.get('room') ?? new Map()
     const [held, before] = first(links)
@@ -68,7 +74,7 @@ export class PairRoom extends DurableObject {
     if (action === 'close') {
       result = { status: registry.close(held) ? 200 : 404, payload: null }
     } else if (action !== 'alarm') {
-      result = registry.transact(id, action, body, authorization, user)
+      result = registry.transact(id, action, body, authorization, user, limits)
     }
     const [room, after] = first(links)
     if (after !== before) {
@@ -112,7 +118,7 @@ async function v2(request, env, url, hooks) {
   const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
   // What the registry is shown: the starter credential to create a room,
   // nothing for a join, and otherwise the participant token it issued.
-  let authorization, subject, actor, user
+  let authorization, subject, actor, user, limits
   if (action === 'invite') {
     // A creation grant names an operator's label. Only a sign-in is a verified name.
     subject = verifyCreator(env, offered)?.subject
@@ -144,9 +150,12 @@ async function v2(request, env, url, hooks) {
     // Without a host that signs users in, no guest could ever join such a room.
     if (body.verified !== undefined && !hooks.authenticate) return refuse(400)
     id = body.id
+    // Only the three numbers cross to the room, whatever else the host's answer holds.
+    const { linkTtlMs, sessionTtlMs, maxMessages } = await hooks.limits?.({ user: user ?? null, subject }) ?? {}
+    limits = { linkTtlMs, sessionTtlMs, maxMessages }
   }
   let { status, payload } = await named(env, id).perform({
-    action, id: action === 'invite' ? null : id, body, authorization, subject, actor, user,
+    action, id: action === 'invite' ? null : id, body, authorization, subject, actor, user, limits,
   })
   if (action === 'invite' && status === 201) {
     payload = {
@@ -161,7 +170,8 @@ async function v2(request, env, url, hooks) {
 
 // The answer to a request under /v2/ or /join/, or null for any other
 // path, which is the host's to answer. `hooks.authenticate`, if the host
-// gives one, turns a sign-in token into { user } or null. What it throws
+// gives one, turns a sign-in token into { user } or null. `hooks.limits`
+// says what a new room is allowed, for an invite alone. What either throws
 // is a 503.
 export async function relay(request, env, hooks = {}) {
   const url = new URL(request.url)

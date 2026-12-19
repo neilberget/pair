@@ -45,7 +45,7 @@ test('a whole exchange returns a status and a payload, with no transport', () =>
   const { id, guest, proof, registry, invite, join } = fixture()
   const opened = invite()
   assert.equal(opened.status, 201)
-  assert.deepEqual(Object.keys(opened.payload), ['token', 'phase', 'expires'])
+  assert.deepEqual(Object.keys(opened.payload), ['token', 'phase', 'expires', 'sessionTtlMs', 'maxMessages'])
   const starter = bearer(opened.payload.token)
   assert.deepEqual(registry.inspect(id), { phase: 'open', expires: 1100 })
   assert.deepEqual(registry.findOpen('code', found => found === id ? 'code' : ''), { id, expires: 1100 })
@@ -66,7 +66,7 @@ test('a whole exchange returns a status and a payload, with no transport', () =>
   assert.equal(registry.transact(id, 'send', { index: 0, box }, starter).status, 409)
   assert.deepEqual(registry.transact(id, 'status', undefined, starter), { status: 200, payload: {
     phase: 'connected', expires: 1200, guest, guestProof: proof, starterProof: proof,
-    messages: [{ side: 'guest', box }], read: {},
+    messages: [{ side: 'guest', box }], read: {}, sessionTtlMs: 200, maxMessages: 40,
   } })
   // A side says how far its agent has been shown the conversation. The tag
   // is opaque here, and the mark never moves back or past what is stored.

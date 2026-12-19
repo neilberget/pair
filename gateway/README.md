@@ -2,8 +2,9 @@
 
 The relay behind `pair remote share`: a Cloudflare Worker with one Durable
 Object per invitation. It passes encrypted text between two Pair clients
-and holds it for at most fifteen minutes. It never has a key that opens a
-message. Deploy it as it is, or mount it in a Worker of your own that
+and holds it only while their session runs: fifteen minutes for clients up
+to v0.6.1, an hour for newer ones, and never more than four. It never has
+a key that opens a message. Deploy it as it is, or mount it in a Worker of your own that
 wants to know when rooms open and close.
 
 This is an unaudited pilot. Use made-up text and clients you control.
@@ -72,7 +73,7 @@ import { PairRoom as Room, closeRoom, relay } from 'pair-gateway'
 // Bind this class as the Durable Object namespace ROOMS, with SQLite storage.
 export class PairRoom extends Room {
   async observe(event) {
-    // { type: 'join', room, at, phase: 'pending', was: 'open', messages: 0, expires, guest }
+    // { type: 'join', room, at, phase: 'pending', was: 'open', messages: 0, maxMessages: 40, expires, guest }
     await this.env.DB.prepare('...').bind(event.room, event.type).run()
   }
 }
@@ -94,8 +95,9 @@ export default {
   `starter`, `guest`, `host` or `expiry`. A room that runs out of time ends
   by its alarm, with no request, and that is reported too.
 - **Metadata only.** An event carries the room's ID, the time, the phase
-  before and after, the message count, the expiry, the subject of the
-  creation grant on an invite and the guest's unverified name on a join.
+  before and after, the message count and the most the room takes, the
+  expiry, the subject of the creation grant on an invite and the guest's
+  unverified name on a join.
   In a room where a side signed in, it also carries `users`, as below.
   No ciphertext, key, proof, token or credential is ever in one.
 - **Order.** Events from one room can reach a slow host out of order.
@@ -106,6 +108,44 @@ export default {
 - **Closing.** `closeRoom` checks no credential. It is for code that holds
   the binding and has made its own decision. The observer hears of it as an
   end by `host`.
+
+### Setting a room's limits
+
+A room has three limits: how long its link takes a request, how long the
+session runs once accepted, and how many messages both sides send between
+them. The relay's own are 30 minutes, 60 minutes and 100 messages. A host
+can give each new room others, such as what a user chose in its settings:
+
+```js
+const answer = await relay(request, env, {
+  // Any of the three, or nothing for the relay's own.
+  limits: ({ user, subject }) => ({ linkTtlMs: 900000, sessionTtlMs: 7200000, maxMessages: 150 }),
+})
+```
+
+- **When.** `limits` is called once for each invite that passed its
+  credential check. `user` is the signed-in starter's name, or null for a
+  creation grant. `subject` is the grant's subject, or that same name.
+- **Bounds.** A link lasts 1 minute to 2 hours, a session 1 minute to
+  4 hours, and a room takes 1 to 200 messages. The relay brings a number
+  outside those to the nearest one inside. A limit that is left out or is
+  not a whole number is the relay's own. What `limits` throws is a 503,
+  and no room is made.
+- **Older clients.** Pair up to v0.6.1 refuses a link of more than eleven
+  minutes, stops reading a room that holds more than 40 messages, tells a
+  guest's user that a session is fifteen minutes, and lets its owner clear
+  local records after thirty. So a room gets more than 10 minutes,
+  15 minutes and 40 messages only if both of its clients ask. A client
+  asks by adding `"limits": true` to its invite or join body, which says
+  that it reads its room's limits from the relay's answers. An invite
+  without it makes a room as older clients assume. A join without it
+  brings the room down to 15 minutes and 40 messages. Limits below those
+  apply to every client.
+- **What both sides are told.** The answers to invite, join and status
+  carry `sessionTtlMs` and `maxMessages`. Status has the last word, since
+  a join can lower both. Events carry `maxMessages`. `limits` is only a
+  flag: a client cannot ask for a number, and any other value is a 400.
+- **Messages stay 4096 bytes** of text each, whatever the room's limits.
 
 ### Signing users in
 
@@ -249,9 +289,11 @@ side and index, and pin hashes of seen ciphertexts to detect rewrites.
 
 The `/v2` endpoints verify each credential's purpose and room before routing
 to a SQLite-backed Durable Object. The [registry](registry.mjs)
-checks roles, consent, sequence and expiry. Acceptance starts a 15-minute
-window with at most 40 messages. Closing or expiry replaces the active
-record with a marker to prevent reuse for another 25 minutes. Requests
+checks roles, consent, sequence and expiry. Acceptance starts the room's
+session window, with its own count of messages: 15 minutes and 40 for
+released clients, as "Setting a room's limits" above has it. Closing or
+expiry replaces the active record with a marker to prevent reuse for as
+long as that room's link and session could have run together. Requests
 check expiry even if a background alarm is delayed. This is application
 cleanup, without guarantees about the hosting provider's retention.
 
@@ -297,7 +339,9 @@ Verify the system clock before running `pair remote clean-links --confirm`.
 Each run checks eligibility again. A private record and its scratch copy
 count together. Locked, recent, shared or unexpected files are skipped.
 The 30-minute threshold uses file modification times and exceeds the
-maximum ten-minute invitation plus fifteen-minute session. Cleanup
+ten-minute invitation plus fifteen-minute session that this client is
+given. A client that asks the relay for longer limits has to keep its
+records for as long as those allow. Cleanup
 never contacts the service. An access refusal gives no proof of closure.
 
 ## Remaining work

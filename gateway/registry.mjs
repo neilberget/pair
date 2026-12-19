@@ -17,6 +17,19 @@ const reply = (status, payload) => ({ status, payload })
 const signed = ({ users, verifiedOnly }) => ({ ...(users && { users }), ...(verifiedOnly && { verifiedOnly }) })
 const fail = (status, error) => reply(status, { error })
 
+// What every client older than `limits: true` takes for granted and tells
+// its user: a link good for ten minutes, a session of fifteen, 40 messages.
+const ASSUMED = { linkTtlMs: 600000, sessionTtlMs: 900000, maxMessages: 40 }
+// The least and the most a room may be given, whoever asks.
+export const BOUNDS = {
+  linkTtlMs: [60000, 7200000], sessionTtlMs: [60000, 14400000], maxMessages: [1, 200],
+}
+// No more than an older client assumes, for each limit named.
+const cap = (limits, ...names) =>
+  ({ ...limits, ...Object.fromEntries(names.map(name => [name, Math.min(limits[name], ASSUMED[name])])) })
+// How many messages a stored room takes. One stored before rooms kept their limits takes 40.
+export const most = link => link.limits?.maxMessages ?? ASSUMED.maxMessages
+
 function matches(stored, offered) {
   if (typeof stored !== 'string') return false
   const expected = Buffer.from(stored, 'hex')
@@ -34,20 +47,42 @@ function fields(body, ...names) {
     Object.keys(body).length === names.length && names.every(name => Object.hasOwn(body, name))
 }
 
+// The same, for a body that may also carry flags. Each is left out or exactly true.
+function flagged(body, flags, ...names) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false
+  const rest = { ...body }
+  for (const flag of flags) if (rest[flag] === true) delete rest[flag]
+  return fields(rest, ...names)
+}
+
 // `links` needs get, set, has, delete, size and iteration over entries.
 // A stored link is plain JSON data and is never changed in place: every
 // change is a set() of a new object, so a store that records writes or
-// hands out copies sees all of them.
+// hands out copies sees all of them. `ttlMs`, `sessionMs` and `maxMessages`
+// are what a room gets when its invite names no limits of its own.
 export function createRegistry({
-  credential, now = Date.now, ttlMs = 600000, sessionMs = 900000, links = new Map(),
+  credential, now = Date.now, ttlMs = 1800000, sessionMs = 3600000, maxMessages = 100, links = new Map(),
 }) {
   if (typeof credential !== 'string' || !credential.trim()) throw new Error('Missing starter credential')
   const creator = bearer(credential)
+  const defaults = { linkTtlMs: ttlMs, sessionTtlMs: sessionMs, maxMessages }
+  // A room's own limits. One stored before rooms kept them is as old clients assume.
+  const held = link => link.limits ?? cap(defaults, 'linkTtlMs', 'sessionTtlMs', 'maxMessages')
+  // What an answer says of them. A join can bring both down, so status has the last word.
+  const told = link => (({ sessionTtlMs, maxMessages }) => ({ sessionTtlMs, maxMessages }))(held(link))
+  // The limits for a new room: each one given as a whole number, kept
+  // within BOUNDS, and the default for any other.
+  const settle = given => Object.fromEntries(Object.entries(defaults).map(([name, usual]) => {
+    const value = given?.[name]
+    const [least, top] = BOUNDS[name]
+    return [name, Number.isSafeInteger(value) ? Math.min(Math.max(value, least), top) : usual]
+  }))
 
   // Discard all private data when retiring. Prevent a previously shared
   // URL from being reissued for the lifetime of another complete exchange.
   function retire(id, at) {
-    const expires = at + ttlMs + sessionMs
+    const { linkTtlMs, sessionTtlMs } = held(links.get(id))
+    const expires = at + linkTtlMs + sessionTtlMs
     links.set(id, { phase: 'ended', expires })
     return expires
   }
@@ -81,8 +116,15 @@ export function createRegistry({
   // such as the empty one: present, and wrong. `user` is a name the caller
   // has verified for this request by its own means, or nothing. It is
   // never read from a body: an invite's becomes the starter and a join's
-  // the guest.
-  function transact(id, action, body, authorization, user) {
+  // the guest. `limits` is what the caller allows a new room, and counts
+  // for an invite alone: any of linkTtlMs, sessionTtlMs and maxMessages.
+  //
+  // A client says `limits: true` to be given more than older clients assume,
+  // and then reads what its room allows from the answers. A room gets more
+  // only if both sides say it: an invite without it makes a room as older
+  // clients assume, and a join without it brings the room down to fifteen
+  // minutes and 40 messages, which that guest's user was told before agreeing.
+  function transact(id, action, body, authorization, user, limits) {
     if (!ACTIONS.has(action)) return fail(404, 'Unknown endpoint')
     const at = now()
     const link = lookup(id, at)
@@ -95,40 +137,43 @@ export function createRegistry({
     if (action === 'invite') {
       if (!matches(creator, offered)) return denied()
       // `verified: true` lets only a guest with a verified name ask to join.
-      const only = fields(body, 'id', 'verified') && body.verified === true
-      if ((!only && !fields(body, 'id')) || !key(body.id)) return invalid()
+      if (!flagged(body, ['verified', 'limits'], 'id') || !key(body.id)) return invalid()
+      const only = body.verified === true
       if (links.has(body.id)) return conflict()
       if (links.size >= MAX_LINKS) return fail(503, 'Invitation limit reached')
       const token = issue()
-      const expires = at + ttlMs
+      const allowed = body.limits === true ? settle(limits)
+        : cap(settle(limits), 'linkTtlMs', 'sessionTtlMs', 'maxMessages')
+      const expires = at + allowed.linkTtlMs
       const link = {
         phase: 'open', expires, starter: bearer(token), guest: null, guestAuth: null, messages: [],
-        guestProof: null, starterProof: null,
+        guestProof: null, starterProof: null, limits: allowed,
         ...((user || only) && { users: { starter: user ?? null, guest: null } }),
         ...(only && { verifiedOnly: true }),
       }
       links.set(body.id, link)
-      return reply(201, { token, phase: 'open', expires, ...signed(link) })
+      return reply(201, { token, phase: 'open', expires, ...told(link), ...signed(link) })
     }
 
     if (!link) return fail(404, 'Invitation unavailable')
     if (action === 'join') {
       if (auth) return denied()
       if (link.phase !== 'open') return conflict()
-      if (!fields(body, 'name', 'key', 'proof') || !key(body.key) || body.key === id || !key(body.proof) ||
+      if (!flagged(body, ['limits'], 'name', 'key', 'proof') || !key(body.key) || body.key === id || !key(body.proof) ||
           typeof body.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(body.name)) {
         return invalid()
       }
       // Refused with the request slot still free, so the guest can sign in and ask again.
       if (link.verifiedOnly && !user) return fail(403, 'Sign-in required')
       const token = issue()
+      const allowed = body.limits === true ? held(link) : cap(held(link), 'sessionTtlMs', 'maxMessages')
       const pending = {
         ...link, phase: 'pending', guest: { name: body.name, key: body.key },
-        guestAuth: bearer(token), guestProof: body.proof,
+        guestAuth: bearer(token), guestProof: body.proof, limits: allowed,
         ...(user && { users: { starter: link.users?.starter ?? null, guest: user } }),
       }
       links.set(id, pending)
-      return reply(200, { token, phase: 'pending', expires: link.expires, ...signed(pending) })
+      return reply(200, { token, phase: 'pending', expires: link.expires, ...told(pending), ...signed(pending) })
     }
 
     const starter = matches(link.starter, offered)
@@ -136,7 +181,9 @@ export function createRegistry({
     if (!starter && !isGuest) return denied()
     if (action === 'status') {
       const { phase, expires, guest, guestProof, starterProof, messages, read = {} } = link
-      return reply(200, { phase, expires, guest, guestProof, starterProof, messages, read, ...signed(link) })
+      return reply(200, {
+        phase, expires, guest, guestProof, starterProof, messages, read, ...told(link), ...signed(link),
+      })
     }
     if (action === 'end') {
       if (!fields(body)) return invalid()
@@ -147,7 +194,7 @@ export function createRegistry({
       if (!starter) return fail(403, 'Only the starter can accept')
       if (!fields(body, 'key', 'proof') || !key(body.key) || !key(body.proof)) return invalid()
       if (link.phase !== 'pending' || body.key !== link.guest.key) return conflict()
-      const expires = at + sessionMs
+      const expires = at + held(link).sessionTtlMs
       links.set(id, { ...link, phase: 'connected', starterProof: body.proof, expires })
       return reply(200, { phase: 'connected', expires })
     }
@@ -169,7 +216,7 @@ export function createRegistry({
     if (!fields(body, 'index', 'box') || !Number.isSafeInteger(body.index) ||
         typeof body.box !== 'string' || body.box.length < 32 || body.box.length > 6000 ||
         Buffer.from(body.box, 'base64url').toString('base64url') !== body.box) return invalid()
-    if (link.messages.length >= 40) return fail(409, 'Message limit reached')
+    if (link.messages.length >= held(link).maxMessages) return fail(409, 'Message limit reached')
     if (body.index !== link.messages.length) return fail(409, 'Message index changed')
     const message = { side: starter ? 'starter' : 'guest', box: body.box }
     links.set(id, { ...link, messages: [...link.messages, message] })

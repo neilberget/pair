@@ -65,7 +65,7 @@ test('a host hears of each step as metadata, and its own failure changes nothing
     { type: 'send', room: id, phase: 'connected', was: 'connected', messages: 1, expires: accepted.expires },
     { type: 'send', room: id, phase: 'connected', was: 'connected', messages: 2, expires: accepted.expires },
     { type: 'end', room: id, phase: 'ended', was: 'connected', messages: 2, by: 'host' },
-  ])
+  ].map(event => ({ ...event, maxMessages: 40 })))
   const told = JSON.stringify(events)
   for (const secret of secrets) assert.equal(told.includes(secret), false)
 })
@@ -75,7 +75,9 @@ test('an end names the side that ended, and a host can close a room nobody joine
   await v2Join(declined)
   await declined.v2(declined.id + '/end', declined.starter.token, {})
   const { at, ...end } = (await declined.seen()).at(-1)
-  assert.deepEqual(end, { type: 'end', room: declined.id, phase: 'ended', was: 'pending', messages: 0, by: 'starter' })
+  assert.deepEqual(end, {
+    type: 'end', room: declined.id, phase: 'ended', was: 'pending', messages: 0, maxMessages: 40, by: 'starter',
+  })
 
   const left = await room()
   const guest = await v2Join(left)
@@ -110,7 +112,7 @@ test('a room that runs out of time ends by expiry, with no request', async () =>
   } while (events.length < 2 && Date.now() < deadline)
   assert.deepEqual(events.map(event => event.type), ['invite', 'end'])
   const { at, ...end } = events[1]
-  assert.deepEqual(end, { type: 'end', room: id, phase: 'ended', was: 'open', messages: 0, by: 'expiry' })
+  assert.deepEqual(end, { type: 'end', room: id, phase: 'ended', was: 'open', messages: 0, maxMessages: 40, by: 'expiry' })
   assert.ok(at >= events[0].at && at <= Date.now())
 })
 

@@ -23,7 +23,21 @@ export interface RoomUsers {
   guest: string | null
 }
 
-/** What a host that signs users in gives relay(). Every part is optional. */
+/**
+ * How long and how much one room may run. Each is a whole number, kept
+ * within the relay's bounds: a link from 1 minute to 2 hours, a session
+ * from 1 minute to 4 hours, 1 to 200 messages.
+ */
+export interface RoomLimits {
+  /** How long the link takes its one request. 30 minutes unless given. */
+  linkTtlMs: number
+  /** How long the session runs from its acceptance. 60 minutes unless given. */
+  sessionTtlMs: number
+  /** How many messages both sides may send between them. 100 unless given. */
+  maxMessages: number
+}
+
+/** What a host gives relay(). Every part is optional. */
 export interface RelayHooks {
   /**
    * Whose sign-in token this is, or null if it is unknown or revoked. Called
@@ -34,6 +48,17 @@ export interface RelayHooks {
    * counts as null. What this throws becomes a 503.
    */
   authenticate?(token: string): { user: string } | null | Promise<{ user: string } | null>
+  /**
+   * What a new room may have. Called once for each invite that passed its
+   * credential check, with the signed-in starter's name as `user`, or null
+   * for a creation grant, whose subject is `subject` either way. Any limit
+   * left out, or not a whole number, is the relay's own. The room gets no
+   * more than older clients assume (10 minutes, 15 minutes, 40 messages)
+   * unless both of its clients say that they read their limits from the
+   * relay. What this throws becomes a 503, and no room is made.
+   */
+  limits?(starter: { user: string | null, subject: string }):
+    Partial<RoomLimits> | null | undefined | Promise<Partial<RoomLimits> | null | undefined>
 }
 
 /** One change to one room. Metadata only: never a message, key, proof or token. */
@@ -46,8 +71,10 @@ export interface RoomEvent {
   phase: Phase
   /** The phase before this change, or null for an invite. */
   was: Exclude<Phase, 'ended'> | null
-  /** How many messages the room holds, of at most 40. */
+  /** How many messages the room holds. */
   messages: number
+  /** How many it may hold. A join by an older client can bring it down to 40. */
+  maxMessages: number
   /** When the room ends if nothing else happens. Absent on an end. */
   expires?: number
   /** On an invite: the subject of the creation grant that made the room, or the signed-in starter's name. */
@@ -71,7 +98,8 @@ export class PairRoom<Env extends GatewayEnv = GatewayEnv> extends DurableObject
 
 /**
  * The answer to a request under /v2/ or /join/, or null for any other path.
- * With no hooks the relay knows nobody by name and behaves as it does alone.
+ * With no hooks the relay knows nobody by name, gives every room its own
+ * limits and behaves as it does alone.
  */
 export function relay(request: Request, env: GatewayEnv, hooks?: RelayHooks): Promise<Response | null>
 

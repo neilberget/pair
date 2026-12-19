@@ -137,7 +137,7 @@ test('two clients complete an exchange with a creation grant and a one-room link
   const { env, request, v2, invite, credential, access, creator } = client()
   const id = key()
   const created = await ok(invite(id), 201)
-  assert.deepEqual(Object.keys(created), ['token', 'phase', 'expires', 'grant'])
+  assert.deepEqual(Object.keys(created), ['token', 'phase', 'expires', 'sessionTtlMs', 'maxMessages', 'grant'])
   const { token, expires, grant } = created
   assert.equal(created.phase, 'open')
   assert.ok(Number.isSafeInteger(expires) && expires > Date.now() && expires <= Date.now() + 600000)
@@ -152,7 +152,7 @@ test('two clients complete an exchange with a creation grant and a one-room link
 
   const peer = candidate('Guest')
   const joined = await ok(v2(id + '/join', grant, peer))
-  assert.deepEqual(Object.keys(joined), ['token', 'phase', 'expires'])
+  assert.deepEqual(Object.keys(joined), ['token', 'phase', 'expires', 'sessionTtlMs', 'maxMessages'])
   assert.deepEqual([joined.phase, joined.expires], ['pending', expires])
   const guest = joined.token
   assert.equal(unwrapToken(env, id, guest).role, 'guest')
@@ -361,9 +361,13 @@ test('alone, the relay knows nobody by name and says nothing of names', async ()
   const { token, grant } = await ok(invite(id), 201)
   // A token shown by a guest is neither checked nor kept.
   const joined = await ok(v2(id + '/join', grant, candidate('Guest'), { 'Pair-Identity': 'signed-in-ben' }))
-  assert.deepEqual(Object.keys(joined), ['token', 'phase', 'expires'])
+  assert.deepEqual(Object.keys(joined), ['token', 'phase', 'expires', 'sessionTtlMs', 'maxMessages'])
   const status = await ok(v2(id, token))
   assert.equal('users' in status || 'verifiedOnly' in status, false)
+  // With no host to say otherwise, a client that reads its limits gets the relay's own.
+  const roomy = await ok(v2('invite', client().creator, { id: key(), limits: true }), 201)
+  assert.deepEqual([roomy.sessionTtlMs, roomy.maxMessages], [3600000, 100])
+  assert.ok(roomy.expires > Date.now() + 1790000 && roomy.expires <= Date.now() + 1800000)
 })
 
 test('a link that outlives its room no longer joins', async t => {
@@ -380,7 +384,7 @@ test('a link that outlives its room no longer joins', async t => {
   // The room object is the one named for /v2, and its alarm is set.
   const probe = async method => (await mf.dispatchFetch(origin + '/probe/v2:' + id, { method })).json()
   assert.deepEqual(await probe('GET'), {
-    fields: ['expires', 'guest', 'guestAuth', 'guestProof', 'messages', 'phase', 'starter', 'starterProof'],
+    fields: ['expires', 'guest', 'guestAuth', 'guestProof', 'limits', 'messages', 'phase', 'starter', 'starterProof'],
     phase: 'open', expires, alarm: expires,
   })
   await probe('POST')
