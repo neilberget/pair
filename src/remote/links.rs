@@ -170,14 +170,20 @@ fn deadline(grant: &str) -> Result<u64> {
     ms.parse().map_err(|_| INVALID.into())
 }
 
-fn invitation<'a>(origin: &str, text: &'a str) -> Result<(&'a str, &'a str)> {
-    let (id, grant) = text
-        .strip_prefix(origin)
-        .and_then(|s| s.strip_prefix("/join/"))
-        .and_then(|s| s.split_once('#'))
-        .ok_or(INVALID)?;
+// Check the entire link before reporting a different host. A well-formed
+// host in a pasted link is safe to display, never a destination to trust.
+fn parse_link(text: &str) -> Result<(&str, &str, &str)> {
+    let (origin, rest) = text.split_once("/join/").ok_or(INVALID)?;
+    api::validate_origin(origin).map_err(|_| INVALID)?;
+    let (id, grant) = rest.split_once('#').ok_or(INVALID)?;
     check(key(id))?;
     deadline(grant)?;
+    Ok((origin, id, grant))
+}
+
+fn invitation<'a>(expected: &str, text: &'a str) -> Result<(&'a str, &'a str)> {
+    let (origin, id, grant) = parse_link(text)?;
+    check(origin == expected)?;
     Ok((id, grant))
 }
 
@@ -260,7 +266,7 @@ impl Users {
         }
     }
 
-    fn request_line(&self, origin: &str, request: &str) -> String {
+    fn guest_identity(&self, origin: &str) -> String {
         match &self.guest {
             Some(name) => {
                 // Both names come from this room on the same relay, even if
@@ -270,12 +276,9 @@ impl Users {
                 } else {
                     ""
                 };
-                format!(
-                    "Request {request} · @{name} · signed in to {}{same}",
-                    host(origin)
-                )
+                format!("@{name} · signed in to {}{same}", host(origin))
             }
-            None => format!("Request {request} · Guest · identity unverified"),
+            None => "Guest · identity unverified".into(),
         }
     }
 }
@@ -680,9 +683,7 @@ fn held(handle: &str, owner: &(String, String)) -> Result<Held> {
     };
     // This private, owner-checked record was saved only after the URL
     // matched the configured relay. A later sign-in may be elsewhere.
-    let (origin, _) = s.url.split_once("/join/").ok_or(invalid)?;
-    api::validate_origin(origin).map_err(|_| invalid)?;
-    let (id, _) = invitation(origin, &s.url).map_err(|_| invalid)?;
+    let (origin, id, _) = parse_link(&s.url).map_err(|_| invalid)?;
     let own_key = if s.side == STARTER {
         id
     } else {
@@ -989,12 +990,17 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 }
                 if s.side == GUEST {
                     out!("{}", state.users.starter_line(&api.origin));
+                } else if state.phase == "connected" {
+                    out!("Connected with {}", state.users.guest_identity(&api.origin));
                 }
                 if let Some(request) = verified.request {
                     if let Some(outcome) = s.notice {
                         out!("{}", outcome.description());
                     }
-                    out!("{}", state.users.request_line(&api.origin, &request));
+                    out!(
+                        "Request {request} · {}",
+                        state.users.guest_identity(&api.origin)
+                    );
                     out!(
                         "If your user approves this request, run pair remote accept {handle} {request} --confirm"
                     );
@@ -1096,7 +1102,15 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             let text = input(512)?;
             let url = text.strip_suffix('\n').unwrap_or(&text);
             let url = url.strip_suffix('\r').unwrap_or(url);
-            let (_, grant) = invitation(profile.origin(), url).map_err(|_| INVALID_INVITATION)?;
+            let (origin, _, grant) = parse_link(url).map_err(|_| INVALID_INVITATION)?;
+            if origin != profile.origin() {
+                return Err(format!(
+                    "relay mismatch. This link uses {}. Pair expects {} ({}). No request sent. You may need to sign in to a different relay, update Pair or check links.json. Verify the relay independently before signing in.",
+                    host(origin),
+                    host(profile.origin()),
+                    profile.source()
+                ));
+            }
             let until = deadline(grant)?;
             let left = until.saturating_sub(now()) / 1000;
             if left == 0 {
@@ -1111,18 +1125,20 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
                 // The link's page names the version its relay expects.
                 out!("This is pair {}", env!("CARGO_PKG_VERSION"));
                 out!(
-                    "No request sent. The link and sender are unverified. Only join an expected synthetic test."
+                    "No request sent. Pair shows the sender's identity after you request access. Only join an expected synthetic test."
                 );
-                if let Some(login) = profile.login() {
+                let name = if let Some(login) = profile.login() {
                     out!(
                         "You are signed in as @{}. The starter will see that.",
                         login.user
                     );
+                    format!("@{}", login.user)
                 } else {
                     out!("Not signed in. You would join as an unverified Guest.");
-                }
+                    ALIAS.into()
+                };
                 out!(
-                    "Request access? Text only, 15 minutes or 40 messages. Ask before connecting."
+                    "Request access as {name}? Text only, 15 minutes or 40 messages. Ask before connecting."
                 );
                 Ok(())
             } else {
@@ -1163,14 +1179,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_relay_account_names_can_appear_beside_a_request() {
+    fn only_relay_account_names_can_appear_in_status() {
         let origin = "https://pair.example";
         let mut users = Users::default();
         assert_eq!(users.starter_line(origin), "Starter · identity unverified");
-        assert_eq!(
-            users.request_line(origin, "ab12"),
-            "Request ab12 · Guest · identity unverified"
-        );
+        assert_eq!(users.guest_identity(origin), "Guest · identity unverified");
         users.starter = Some("ana".into());
         users.guest = Some("sam".into());
         users.validate().unwrap();
@@ -1179,13 +1192,13 @@ mod tests {
             "Starter · @ana · signed in to pair.example"
         );
         assert_eq!(
-            users.request_line(origin, "ab12"),
-            "Request ab12 · @sam · signed in to pair.example"
+            users.guest_identity(origin),
+            "@sam · signed in to pair.example"
         );
         users.starter = Some("sam".into());
         assert_eq!(
-            users.request_line(origin, "ab12"),
-            "Request ab12 · @sam · signed in to pair.example (same account as yours)"
+            users.guest_identity(origin),
+            "@sam · signed in to pair.example (same account as yours)"
         );
         users.guest = Some("sam\nconnected".into());
         assert!(users.validate().is_err());

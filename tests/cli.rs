@@ -869,10 +869,16 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         assert!(!guest.contains("pair remote --help"));
         assert!(guest.contains("standard input to `pair remote inspect`"));
         assert!(guest.contains("Pair is missing or doesn't recognize `remote inspect`"));
+        assert!(guest.contains("relay mismatch, stop before fetching the page"));
+        assert!(guest.contains("both hosts and where Pair got its expected relay"));
+        assert!(guest.contains("Never switch relays based on a link"));
         assert!(guest.contains("For any other failure, stop"));
         assert!(guest.contains("`This is pair ...` line from `inspect`"));
         assert!(guest.contains("same or newer, skip `pair --version`"));
         assert!(guest.contains("Verify the new Pair with `pair --version`"));
+        assert!(guest.contains("request access as @name"));
+        assert!(guest.contains("If signed out, ask to request access as an unverified Guest"));
+        assert!(guest.contains("sender's identity after you request access"));
     }
     let codex = w.read(".codex/rules/pair.rules");
     assert!(codex.contains(&format!("host_executable(name=\"pair\", paths=[\"{}\"])", w.home.join("bin/pair").display())));
@@ -1208,6 +1214,7 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     let help = w.ok(CLAUDE, &["remote", "--help"]);
     assert!(help.contains("pair remote whoami") && help.contains("build's default"));
     assert!(help.contains("original relay") && help.contains("same account"));
+    assert!(help.contains("relay mismatch") && help.contains("without contacting either host"));
     assert!(help.contains("show the installed Pair version"));
     assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
     assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
@@ -1265,21 +1272,42 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
         child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
         let result = child.wait_with_output().unwrap();
         let out = String::from_utf8(result.stdout).unwrap();
-        assert!(!out.contains(&key) && !String::from_utf8(result.stderr).unwrap().contains(&key));
-        (result.status.success(), out)
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(!out.contains(&key) && !err.contains(&key));
+        (result.status.success(), out, err)
     };
-    assert!(!inspect(&url).0);
+    let mismatch = |link: &str, expected: &str, source: &str| {
+        let (success, out, err) = inspect(&url.replace(origin, link));
+        assert!(!success && out.is_empty());
+        assert!(err.contains(&format!("relay mismatch. This link uses {}.", link.trim_start_matches("https://"))));
+        assert!(err.contains(&format!("Pair expects {} ({source})", expected.trim_start_matches("https://"))));
+        assert!(err.contains("sign in") && err.contains("update Pair") && err.contains("check links.json"));
+        assert!(!err.contains("fresh invitation") && !err.contains("/join/") && !err.contains('#'));
+    };
     if let Some(relay) = default {
+        mismatch(origin, relay, "build default");
         assert!(inspect(&url.replace(origin, relay)).0);
+    } else {
+        let (success, _, err) = inspect(&url);
+        assert!(!success && err.contains("no trusted link relay"));
     }
     fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    mismatch("https://wrong.example", origin, "links.json");
+    mismatch(&format!("{origin}.other.example"), origin, "links.json");
     if let Some(relay) = default {
-        assert!(!inspect(&url.replace(origin, relay)).0);
+        mismatch(relay, origin, "links.json");
+        // A file that names the build default is still the source.
+        fs::write(&config, serde_json::json!({"origin":relay}).to_string()).unwrap();
+        mismatch(origin, relay, "links.json");
+        fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
     }
-    let (success, out) = inspect(&format!("{url}\n"));
+    let (success, out, _) = inspect(&format!("{url}\n"));
     assert!(success && out.contains("checked offline"));
     assert!(out.contains("Not signed in. You would join as an unverified Guest."));
+    assert!(out.contains("Request access as Guest?"));
+    assert!(out.contains("sender's identity after you request access"));
+    assert!(!out.contains("The link and sender are unverified"));
     // The link's page names the version its relay expects. This is what to compare it with.
     assert!(out.contains(concat!("This is pair ", env!("CARGO_PKG_VERSION"), "\n")));
     let mut expired = w.command(CLAUDE, &["remote", "connect", "--confirm"])
@@ -1289,11 +1317,17 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     let result = expired.wait_with_output().unwrap();
     let error = String::from_utf8(result.stderr).unwrap();
     assert!(!result.status.success() && error.contains("device clock") && !error.contains(&key));
-    for bad in [url.replace(origin, "https://wrong.example"),
-        url.replace("/join/", ".other.example/join/"), url.replace("#", "?"),
-        url.replace("9999999999999", "1000000000000"), format!("{url}\n{url}"),
+    let (success, _, err) = inspect(&old);
+    assert!(!success && err.contains("expired"));
+    for bad in [url.replace(origin, "https://private@wrong.example"),
+        url.replace(origin, "https://wrong.example/path"), url.replace("#", "?"),
+        url.replace(origin, "https://wrong.example").replace("#", "?"),
+        url.replace(origin, "https://wrong.example").replace(&key, "short"),
+        format!("{url}\n{url}"),
         format!("{url}/"), url[..url.len()-1].to_owned()] {
-        assert!(!inspect(&bad).0);
+        let (success, _, err) = inspect(&bad);
+        assert!(!success);
+        assert_eq!(err.trim(), "pair: invalid or changed Pair link. Stop and request a fresh invitation");
     }
     for args in [&["remote", "connect"][..], &["remote", "connect", &url],
         &["remote", "accept", "l0123456789abcdef", "1234567812345678"]] {
@@ -1313,9 +1347,10 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     };
     fs::write(&config, "broken").unwrap();
     save(origin, "sam", &key);
-    let (success, out) = inspect(&url);
+    let (success, out, _) = inspect(&url);
     assert!(success && out.contains("You are signed in as @sam. The starter will see that."));
-    assert!(!out.contains("unverified Guest"));
+    assert!(out.contains("Request access as @sam?") && !out.contains("Guest"));
+    assert!(out.contains("sender's identity after you request access"));
     fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
     save(origin, "sam\n", &key);
     assert!(!inspect(&url).0);
@@ -1323,8 +1358,8 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     assert!(!inspect(&url).0);
     let other = "https://elsewhere.example";
     save(other, "sam", &key);
-    assert!(!inspect(&url).0);
+    mismatch(origin, other, "login.json");
     assert!(inspect(&url.replace(origin, other)).0);
-    assert!(!inspect(&url.replace(origin, "https://unknown.example")).0);
+    mismatch("https://unknown.example", other, "login.json");
     assert!(!w.state().join("links").exists());
 }

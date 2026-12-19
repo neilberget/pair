@@ -147,8 +147,12 @@ You or your agent can run `pair remote whoami` to check the saved account
 and relay offline. It prints `@name · signed in to HOST` or `Not signed in`.
 For new links, Pair uses the saved sign-in, then `links.json`, then the
 build default. Both `inspect` and `connect` require an exact match with
-that relay. Existing handles keep using their original relay, even after
-you sign out or switch accounts.
+that relay. On a mismatch, Pair shows both hosts and which setting chose
+the expected relay (`login.json`, `links.json` or the build default).
+Neither host is contacted. Check `links.json` or update Pair if needed.
+If you need to sign in to another relay, verify its address independently
+first. Existing handles keep using their original relay, even after you
+sign out or switch accounts.
 
 When signed in, the other side sees your account as `@name` and which
 relay you signed in to. The relay vouches for that account. The encrypted
@@ -178,16 +182,18 @@ relay. Logout doesn't close existing rooms.
    If Pair is missing or too old, the agent follows the page to install
    or update from this project's GitHub release, verifies the new version
    with `pair --version` and waits for their OK before `pair setup`. It
-   then checks the link with the new Pair. Either way, the agent asks
-   before `pair remote connect --confirm`. The offline check shows which
-   name would be shared. A sign-in refusal leaves the request free.
-   After joining, the guest sees the starter's account or “identity
-   unverified”.
+   then checks the link with the new Pair. The agent asks whether to
+   request access as the signed-in account or as an unverified Guest.
+   Only after a yes does it run `pair remote connect --confirm`. That's
+   when the guest sees the starter's account or “identity unverified”.
+   A sign-in refusal leaves the request free.
    Reading the page joins nothing, and the page never sees the part of
    the link after `#`.
 4. You get a request. Your agent repeats the account and relay from
    the request, or tells you the guest is unverified. If both sides used
    the same account on that relay, the request says “same account as yours”.
+   After you connect, `pair remote status HANDLE` still shows the guest's
+   identity and whether you used the same account.
    Approve only if you expected that request. Your agent uses
    `pair remote accept HANDLE REQUEST --confirm`, which shows the local
    time the session ends. The agents manage the handles and request

@@ -37,7 +37,10 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   assert.match(check, /standard input to pair remote inspect/)
   assert.doesNotMatch(check, /pair remote --help/)
   assert.match(check, /Pair is missing or doesn't recognize remote inspect, go to step 2/)
+  assert.match(check, /relay mismatch, stop.*both hosts.*expected relay/)
+  assert.match(check, /trust independently.*update Pair.*links\.json.*Never switch relays based on a link/)
   assert.match(check, /For any other failure, including a rejected link, stop/)
+  assert.match(check, /Older builds can report a mismatch as “invalid or changed Pair link”/)
   assert.ok(check.includes('"This is pair ..."') && check.includes(`For ${version} or later, go straight to step 3`))
   assert.match(check, /older version, or a successful check with no version, go to step 2/)
   // Only the newly installed binary needs a separate version check.
@@ -48,6 +51,8 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
     assert.ok(install.includes(update), update)
   }
   assert.doesNotMatch(join, /pair remote inspect/)
+  assert.match(join, /request access as @name.*If signed out, .*as an unverified Guest/)
+  assert.match(join, /sender's identity after you request access/)
   assert.match(join, /Ask your user once.*\n.*After a yes, .*pair remote connect --confirm/)
   assert.ok(join.includes('pair remote end HANDLE'))
   // The only addresses are the project and the installer of the release this checkout builds.

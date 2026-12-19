@@ -35,7 +35,7 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote connect --confirm     request access using that link on stdin
   pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
   pair remote watch HANDLE --once   the same, ending after the first such line
-  pair remote status HANDLE         show the phase, time left, request fingerprint and read receipts
+  pair remote status HANDLE         show the phase, time left, peer identity, request fingerprint and read receipts
   pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text
   pair remote accept HANDLE REQUEST --confirm  approve this request and show the session expiry
   pair remote send HANDLE           send agreed text from stdin
@@ -50,10 +50,14 @@ Keep your profile and codes private. Agents can check pair remote whoami.
 Login uses ORIGIN, then ~/.config/pair/links.json, then the build's default.
 Never take ORIGIN from a link. Inspect and connect require the signed-in
 relay, the configured relay or, if neither is set, the build's default.
+On a relay mismatch, both commands name the two hosts and the source of
+the expected relay without contacting either host.
 Existing handles stay on their original relay. To change relay, identity or
 guest requirements, end the old link and share a new one.
 When signed in, the other side sees your name. The relay vouches for names.
-Unsigned starters appear unverified. Status marks a request from the same account.
+After requesting access, the guest sees the starter's account or an
+unverified identity. Before and after approval, status shows the guest
+and says if you both used the same account.
 Sharing a link allows one request. Ask before requesting or accepting access.
 Send text of any shape with a quoted here-document. The shell leaves it alone:
   pair remote send HANDLE <<'PAIR'

@@ -319,18 +319,23 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
     // A syntactically valid URL cannot select a relay for either command.
     let untrusted = TcpListener::bind("127.0.0.1:0").unwrap();
     untrusted.set_nonblocking(true).unwrap();
-    let wrong = url.replace(
-        &origin,
-        &format!("http://{}", untrusted.local_addr().unwrap()),
-    );
+    let other_origin = format!("http://{}", untrusted.local_addr().unwrap());
+    let wrong = url.replace(&origin, &other_origin);
     for args in [&["inspect"][..], &["connect", "--confirm"]] {
         let result = agent(&guest, args, &wrong).wait_with_output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("request a fresh invitation"));
-        assert_eq!(
-            untrusted.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        assert!(!result.status.success() && result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains(&format!("This link uses {other_origin}.")));
+        assert!(error.contains(&format!("Pair expects {origin} (login.json)")));
+        for private in [id, &grant, "first-login", "@sam"] {
+            assert!(!error.contains(private));
+        }
+        for listener in [&untrusted, &relay] {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
     let connect = agent(&guest, &["connect", "--confirm"], &url);
     let join = reply(
@@ -408,9 +413,18 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
     state["phase"] = json!("connected");
     state["starterProof"] = accepted["proof"].clone();
     state["expires"] = json!(until);
+    let check = agent(&starter, &["status", handle], "");
+    status(&a, &state);
+    let connected = output(check);
+    assert!(connected.contains(&format!(
+        "Connected with @sam · signed in to {origin} (same account as yours)"
+    )));
+    assert!(!connected.contains("Request ") && !connected.contains("remote accept"));
     let wait = agent(&guest, &["wait", other], "");
     status(&b, &state);
-    assert!(output(wait).contains(&expected));
+    let waiting = output(wait);
+    assert!(waiting.contains(&expected));
+    assert!(waiting.contains(&format!("Starter · @sam · signed in to {origin}")));
     let send = agent(&starter, &["send", handle], "hello");
     status(&a, &state);
     let sent = post(&a, "send", json!({"index":0}));

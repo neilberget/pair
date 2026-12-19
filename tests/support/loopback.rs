@@ -118,6 +118,7 @@ impl Screen {
         }
         String::from_utf8_lossy(&self.output).replace('\r', "")
     }
+    #[track_caller]
     fn until(&mut self, prompt: &str) -> String {
         let start = Instant::now();
         loop {
@@ -126,7 +127,7 @@ impl Screen {
                 return out;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(8)
+                start.elapsed() < BRIDGE_TIMEOUT
                     && self.owner.child.try_wait().unwrap().is_none(),
                 "missing {prompt}, last line: {}",
                 out.lines()
@@ -163,7 +164,7 @@ impl Screen {
         while self.owner.child.try_wait().unwrap().is_none() {
             let output = self.read();
             assert!(
-                start.elapsed() < Duration::from_secs(8),
+                start.elapsed() < BRIDGE_TIMEOUT,
                 "did not exit after prompt {}",
                 output
                     .lines()

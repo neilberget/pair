@@ -82,50 +82,60 @@ pub(super) fn login_origin(argument: Option<&str>) -> Result<String> {
         None => {
             configured()?
                 .ok_or("give the trusted relay origin with pair remote login ORIGIN")?
-                .origin
+                .origin()
+                .to_owned()
         }
     };
     validate_origin(&origin)?;
     Ok(origin)
 }
 
-fn configured() -> Result<Option<local::Profile>> {
-    Ok(local::profile()?.or_else(|| {
-        DEFAULT_ORIGIN.map(|origin| local::Profile {
-            origin: origin.into(),
-            creator: None,
-        })
-    }))
+fn configured() -> Result<Option<Profile>> {
+    Ok(match local::profile()? {
+        Some(profile) => Some(Profile::Links(profile)),
+        None => DEFAULT_ORIGIN.map(Profile::BuildDefault),
+    })
 }
 
 pub(super) enum Profile {
     SignedIn(Login),
-    SignedOut(local::Profile),
+    Links(local::Profile),
+    BuildDefault(&'static str),
 }
 
 impl Profile {
     pub fn origin(&self) -> &str {
         match self {
             Self::SignedIn(login) => &login.origin,
-            Self::SignedOut(profile) => &profile.origin,
+            Self::Links(profile) => &profile.origin,
+            Self::BuildDefault(origin) => origin,
+        }
+    }
+
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::SignedIn(_) => "login.json",
+            Self::Links(_) => "links.json",
+            Self::BuildDefault(_) => "build default",
         }
     }
 
     pub fn login(&self) -> Option<&Login> {
         match self {
             Self::SignedIn(login) => Some(login),
-            Self::SignedOut(_) => None,
+            Self::Links(_) | Self::BuildDefault(_) => None,
         }
     }
 
     pub fn starter(&self) -> Result<&str> {
         match self {
             Self::SignedIn(login) => Ok(&login.token),
-            Self::SignedOut(profile) => {
+            Self::Links(profile) => {
                 let grant = profile.creator.as_deref().ok_or(NO_PROFILE)?;
                 creator(grant)?;
                 Ok(grant)
             }
+            Self::BuildDefault(_) => Err(NO_PROFILE.into()),
         }
     }
 }
@@ -145,8 +155,8 @@ pub(super) fn profile() -> Result<Profile> {
     let profile = configured()?.ok_or(
         "no trusted link relay. Use a verified pilot build or an independently provisioned profile",
     )?;
-    validate_origin(&profile.origin)?;
-    Ok(Profile::SignedOut(profile))
+    validate_origin(profile.origin())?;
+    Ok(profile)
 }
 
 pub(super) fn participant(token: &str) -> bool {

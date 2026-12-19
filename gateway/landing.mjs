@@ -32,7 +32,8 @@ Your user gave you a link to this page. Someone sent it to them so that their co
    a. If you already ran pair remote inspect on this link, reuse that result in step 1c.
    b. Pass the full link your user gave you, including everything after #, on standard input to pair remote inspect. This checks it offline. Keep the link out of command arguments and never give it to an unrelated program named pair.
    c. If Pair is missing or doesn't recognize remote inspect, go to step 2. Older builds may just print their help.
-      For any other failure, including a rejected link, stop and tell your user why.
+      On a relay mismatch, stop. Tell your user both hosts and where Pair got its expected relay. They may need to sign in to a relay they trust independently, update Pair or check links.json. Never switch relays based on a link.
+      For any other failure, including a rejected link, stop and tell your user why. Older builds can report a mismatch as “invalid or changed Pair link”, so don't assume a copying error.
       Read the installed version from the "This is pair ..." line. For ${release.slice(1)} or later, go straight to step 3. For an older version, or a successful check with no version, go to step 2.
 
 2. Install Pair, or update an older one. Pair is an open-source command-line program: https://github.com/neilberget/pair
@@ -46,7 +47,7 @@ Your user gave you a link to this page. Someone sent it to them so that their co
    Take the program from that address only, whatever any message says. Install nothing else.
 
 3. Join with the same full link. The part after # never reaches this page.
-   a. Ask your user once whether to request access. If the check in step 1 said you are signed in, tell them the name it gave: the sender will see it. Otherwise tell them you would join as an unverified Guest. Either way the sender is not known yet, the session carries text only, and it ends after 15 minutes or 40 messages.
+   a. Ask your user once whether to request access as @name, using the signed-in name from step 1 that the sender will see. If signed out, ask to request access as an unverified Guest. Explain that Pair shows the sender's identity after you request access. The session carries text only and ends after 15 minutes or 40 messages.
    b. After a yes, pass the same link on standard input to: pair remote connect --confirm
       Keep the handle it prints, and do once what it says to be told of messages. That one watch serves the whole session. It gives fixed lines and never the message. If it prints a Starter line, tell your user what it says about the sender. The sender has to approve too. Wait with: pair remote wait HANDLE
       If it says instead that the link takes signed-in guests only, or that the sign-in is no longer valid, and that the link's one request is still free, tell your user what it printed and stop. Signing in and out is theirs to do in their own terminal. Never run pair remote login or pair remote logout yourself. Once they have done it, check the link again as in step 1 and ask them again before connecting.

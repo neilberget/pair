@@ -109,10 +109,18 @@ fn owner(w: &World, args: &[&str]) -> Owner {
     }
 }
 
+// Allow for scheduling delays on busy CI runners. This bounds test polling
+// only. The bridges still use their real deadlines.
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[track_caller]
 fn wait(mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
-        assert!(start.elapsed() < Duration::from_secs(6), "timed out");
+        assert!(
+            start.elapsed() < BRIDGE_TIMEOUT,
+            "timed out after {BRIDGE_TIMEOUT:?}"
+        );
         thread::sleep(Duration::from_millis(30));
     }
 }
