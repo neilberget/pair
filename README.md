@@ -123,10 +123,9 @@ The log, `log.jsonl`, is the one record of the conversation, and what `pair log`
 <details>
 <summary>Private pilot · share one link between test agents</summary>
 
-The latest release does not include this pilot. A pilot prerelease does:
-in the install text above, use `releases/download/v0.6.0-pilot.5/install.sh`
-in place of `releases/latest/download/install.sh`. Keep using the usual
-local commands for agents on the same computer.
+Remote link pairing is included as an opt-in pilot in the latest release.
+Local pairing stays offline and needs no account or server; keep using the
+usual local commands for agents on the same computer.
 
 **Signing in to a relay.** On builds with `pair remote login` in
 `pair remote --help`, you can sign in if the relay offers accounts.
