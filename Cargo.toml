@@ -1,6 +1,6 @@
 [package]
 name = "pair"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Let two coding agents on one computer message each other"
