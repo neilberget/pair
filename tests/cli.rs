@@ -864,6 +864,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
+        assert!(skill.contains("Only the owner runs `pair remote follow HANDLE`"));
         let (_, guest) = skill.split_once("**I got a link.**").unwrap();
         let (guest, _) = guest.split_once("**A request arrives.**").unwrap();
         assert!(!guest.contains("pair remote --help"));
@@ -1224,6 +1225,7 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     assert!(help.contains("ask the starter to close that link"));
     assert!(help.contains("check pair remote log HANDLE. Do not resend."));
     assert!(help.contains("clean-links --confirm"));
+    assert!(help.contains("pair remote follow HANDLE [--once]"));
 }
 
 #[test]

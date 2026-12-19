@@ -18,7 +18,7 @@ fn answer(listener: &TcpListener, path: &str, status: u16, body: Value) -> Value
     )
 }
 
-fn reply(
+pub(super) fn reply(
     listener: &TcpListener,
     path: &str,
     bearer: Option<&str>,
@@ -171,14 +171,14 @@ fn device_login_polls_at_the_relays_pace_and_logout_always_removes_the_token() {
     assert!(!path.exists());
 }
 
-fn save(w: &World, name: &str, profile: Value) {
+pub(super) fn save(w: &World, name: &str, profile: Value) {
     let path = format!(".config/pair/{name}.json");
     w.put(&path, &profile.to_string());
     fs::set_permissions(w.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 // Use an agent that prints watch instructions rather than launching a watcher.
-fn agent(w: &World, args: &[&str], input: &str) -> Child {
+pub(super) fn agent(w: &World, args: &[&str], input: &str) -> Child {
     let mut child = w
         .command(CLAUDE, &["remote"])
         .args(args)
@@ -197,7 +197,7 @@ fn agent(w: &World, args: &[&str], input: &str) -> Child {
     child
 }
 
-fn output(child: Child) -> String {
+pub(super) fn output(child: Child) -> String {
     let result = child.wait_with_output().unwrap();
     assert!(
         result.status.success(),
@@ -207,7 +207,7 @@ fn output(child: Child) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

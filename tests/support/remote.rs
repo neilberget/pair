@@ -52,6 +52,39 @@ fn owner_login_checks_the_origin_before_contacting_a_relay() {
 }
 
 #[test]
+fn follow_requires_an_owner_terminal_even_for_usage_and_snapshots() {
+    let w = World::new();
+    let (_master, slave) = terminal();
+    let invoke = |who, args: &[&str]| {
+        w.command(who, args).stdin(slave.try_clone().unwrap()).output().unwrap()
+    };
+    let handle = "l0123456789abcdef";
+    for args in [
+        &["remote", "follow"][..],
+        &["remote", "follow", handle],
+        &["remote", "follow", handle, "--once"],
+    ] {
+        for agent in [CLAUDE, CODEX, GROK, AGY] {
+            let result = invoke(agent, args);
+            assert!(!result.status.success() && result.stdout.is_empty());
+            let err = String::from_utf8(result.stderr).unwrap();
+            assert!(err.contains(agent[0].0) && err.contains("owner terminal"));
+        }
+        assert!(w.run(PLAIN, args).err.contains("interactive terminal"));
+    }
+    for args in [&["remote", "follow"][..], &["remote", "follow", handle, "--extra"]] {
+        let result = invoke(PLAIN, args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("usage: pair remote follow HANDLE"));
+    }
+    let bad = invoke(PLAIN, &["remote", "follow", "../other", "--once"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("invalid local link handle"));
+    let missing = invoke(PLAIN, &["remote", "follow", handle]);
+    assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("no link"));
+    assert!(!w.state().join("links").exists());
+}
+
+#[test]
 fn only_an_owner_terminal_can_clean_old_links_even_without_the_original_profile() {
     let w = World::new();
     let dir = w.state().join("links");
@@ -609,3 +642,7 @@ mod loopback;
 #[cfg(all(debug_assertions, feature = "link-local-tests"))]
 #[path = "login.rs"]
 mod login;
+
+#[cfg(all(debug_assertions, feature = "link-local-tests"))]
+#[path = "follow.rs"]
+mod follow;

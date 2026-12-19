@@ -290,6 +290,33 @@ fn publish(
     })
 }
 
+// Published records are replaced atomically. The owner view can read one
+// complete version without taking either lock or cleaning up a writer's
+// scratch file. Retry if the agent replaced the file as we opened it.
+pub(super) fn snapshot(handle: &str) -> Result<Option<super::Session>> {
+    if !valid(handle) {
+        return Err("invalid local link handle".into());
+    }
+    let Some(dir) = links(&home()?, false)? else {
+        return Ok(None);
+    };
+    let [name, ..] = names(handle)?;
+    loop {
+        let file = match open_at(&dir, &name, libc::O_RDONLY) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(STATE.into()),
+        };
+        let bytes = contents(&file, LIMIT, STATE);
+        if file.metadata().map_err(|_| STATE)?.nlink() == 0 {
+            continue;
+        }
+        return serde_json::from_slice(&bytes?)
+            .map(Some)
+            .map_err(|_| STATE.into());
+    }
+}
+
 impl Record {
     pub(super) fn create(handle: &str) -> Result<Self> {
         Self::at(&home()?, handle, true)

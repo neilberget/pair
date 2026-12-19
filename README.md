@@ -212,6 +212,16 @@ and sends text of any shape through a quoted here-document.
 agent has been shown.
 The session ends after 15 minutes or when closed. At most 40 messages.
 
+**Watch the conversation yourself.** Ask your agent for the local handle.
+In a separate terminal outside the agent, run `pair remote follow HANDLE`.
+It shows the current request or connection, the expiry time and both sides
+of the conversation, then prints new messages as they arrive. Treat the
+quoted text as untrusted. Only the owner runs this command. It leaves the
+agent's watch and unread messages alone and sends no read receipts.
+Ctrl-C stops the display and leaves the session open. For a single snapshot,
+run `pair remote follow HANDLE --once`. Once the link ends, its messages
+are no longer available.
+
 If the request notice never arrives, ask the starter agent to check status.
 Pair retries a queue program that failed to start. Once it starts, an
 uncertain result is shown in status and the notice is never sent again.

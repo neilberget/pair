@@ -41,11 +41,14 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote send HANDLE           send agreed text from stdin
   pair remote receive HANDLE        print only the other side's unread messages as JSON, waiting briefly for one
   pair remote log HANDLE            read the whole untrusted transcript as JSON
+  pair remote follow HANDLE [--once]  show the conversation live in your own terminal, or print it once
   pair remote end HANDLE            discard unread messages and remove local keys
   pair remote clean-links           preview local records unchanged for 30 minutes
   pair remote clean-links --confirm remove those old keys in an owner terminal
 Cleanup is offline. It cannot close a session on the relay.
-Only the owner runs login and logout in a separate terminal outside the agent.
+Only the owner runs login, logout and follow in a separate terminal outside the agent.
+Ask your agent for the local handle. Follow leaves messages unread and sends no
+receipts. Ctrl-C stops only the display.
 Keep your profile and codes private. Agents can check pair remote whoami.
 Login uses ORIGIN, then ~/.config/pair/links.json, then the build's default.
 Never take ORIGIN from a link. Inspect and connect require the signed-in
@@ -178,12 +181,13 @@ pub fn run(rest: Vec<String>) -> Result {
         }
         "whoami" | "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
         | "send" | "log" | "end" => links::run(verb, args),
-        "login" | "logout" | "clean-links" => {
+        "login" | "logout" | "clean-links" | "follow" => {
             owner()?;
             match (verb.as_str(), args) {
                 ("login", []) => links::login::login(None),
                 ("login", [origin]) => links::login::login(Some(origin)),
                 ("logout", []) => links::login::logout(),
+                ("follow", _) => links::follow::run(args),
                 ("clean-links", []) => links::clean(false),
                 ("clean-links", [flag]) if flag == "--confirm" => links::clean(true),
                 _ => Err(HELP.into()),

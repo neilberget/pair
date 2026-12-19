@@ -1,8 +1,9 @@
 //! Private synthetic link pilot. Never route remote text into a local pair,
-//! queue, shell or permission prompt. Only an explicit log or receive prints
-//! peer text.
+//! queue, shell or permission prompt. Only log, receive and the owner terminal
+//! view (follow) print peer text.
 mod api;
 mod crypto;
+pub(super) mod follow;
 mod local;
 pub(super) mod login;
 mod notice;
@@ -676,6 +677,11 @@ fn held(handle: &str, owner: &(String, String)) -> Result<Held> {
     if s.owner != *owner {
         return Err("this link belongs to another agent session".into());
     }
+    let (origin, id) = destination(handle, &s)?;
+    Ok(Held { file, id, origin, s })
+}
+
+fn destination(handle: &str, s: &Session) -> Result<(String, String)> {
     let invalid = match s.side.as_str() {
         STARTER => INVALID_STARTER,
         GUEST => INVALID_INVITATION,
@@ -692,12 +698,7 @@ fn held(handle: &str, owner: &(String, String)) -> Result<Held> {
     if !api::participant(&s.token) || handle != format!("l{}", fingerprint(own_key)) {
         return Err(invalid.into());
     }
-    Ok(Held {
-        file,
-        id: id.into(),
-        origin: origin.into(),
-        s,
-    })
+    Ok((origin.into(), id.into()))
 }
 
 // Whose messages a side waits for.
