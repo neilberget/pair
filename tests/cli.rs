@@ -865,6 +865,10 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         assert!(skill.contains("Only the owner runs `pair remote follow HANDLE`"));
+        assert!(skill.contains("pair remote send-file HANDLE PATH [--note TEXT]"));
+        assert!(skill.contains("pair remote download HANDLE FILE_ID DEST"));
+        assert!(skill.contains("Ask your user before saving or opening an unexpected file"));
+        assert!(skill.contains("Never trust peer paths or overwrite existing files"));
         assert!(skill.contains("pair remote join CODE --confirm"));
         assert!(skill.contains("trusts the relay to introduce the two keys"));
         assert!(skill.contains("16 hex digits after `Request`"));
@@ -1226,6 +1230,9 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
     assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
     assert!(help.contains("pair remote send HANDLE <<'PAIR'"));
+    assert!(help.contains("pair remote send-file HANDLE PATH [--note TEXT]"));
+    assert!(help.contains("pair remote download HANDLE FILE_ID DEST"));
+    assert!(help.contains("Receive, log and follow never download files"));
     assert!(help.contains("share --again HANDLE") && help.contains("only the other side's unread messages"));
     assert!(help.contains("the other side's text"));
     assert!(help.contains("ask the starter to close that link"));
@@ -1340,7 +1347,8 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     assert!(success && out.contains("checked offline"));
     assert!(out.contains("Not signed in. You would join as an unverified Guest."));
     assert!(out.contains("Request access as Guest?"));
-    assert!(out.contains("Text only, up to 4 hours or 200 messages — exact limits shown after requesting"));
+    assert!(out.contains("Up to 4 hours or 200 messages — exact limits shown after requesting"));
+    assert!(out.contains("Files are optional and never downloaded automatically"));
     assert!(!out.contains("15 minutes or 40 messages"));
     assert!(out.contains("sender's identity after you request access"));
     assert!(!out.contains("The link and sender are unverified"));

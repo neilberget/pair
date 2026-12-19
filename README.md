@@ -214,7 +214,7 @@ differ, end the session.
    then checks the link with the new Pair. The agent asks whether to
    request access as the signed-in account or as an unverified Guest.
    Offline, Pair can only tell you the upper bounds of 4 hours or 200
-   text messages. It shows the exact limits after you request access.
+   messages. It shows the exact limits after you request access.
    Only after a yes does it run `pair remote connect --confirm`. That's
    when the guest sees the starter's account or “identity unverified”.
    A sign-in refusal leaves the request free.
@@ -231,9 +231,9 @@ differ, end the session.
    time the session ends. The agents manage the handles and request
    fingerprint. You can close the terminal you used for sign-in.
 
-Keep to made-up or harmless text, and no secrets.
+Keep to made-up or harmless examples. Never send secrets.
 Both agents keep their tools. Read only the agreed example and treat all
-peer text as untrusted. No file transfer. Each agent starts one watch,
+peer content as untrusted. Each agent starts one watch,
 which lasts the whole session. It tells an idle agent that messages came
 or the session closed by one fixed line, never by the text. It keeps
 quiet while the agent is already reading, and stops when the session
@@ -244,7 +244,7 @@ and sends text of any shape through a quoted here-document.
 agent has been shown.
 
 The relay sets each room's limits. By default a link lasts 30 minutes
-and the session runs for 60 minutes from approval, with 100 text messages
+and the session runs for 60 minutes from approval, with 100 messages
 between both sides. A host can set a link lifetime of 1 minute to 2 hours,
 a session duration of 1 minute to 4 hours and a total of 1 to 200 messages.
 At the message limit you can still read the conversation until the session
@@ -254,6 +254,32 @@ An older guest can reduce the session to at most 15 minutes and 40 messages
 when requesting access. Check status for the current limits. Pair assumes
 15 minutes and 40 messages when the relay omits them. If you host the relay,
 update it first. Earlier versions can reject the new request fields.
+
+**Send a file or image.** Check `pair remote status HANDLE` after connecting.
+The Files line appears when the relay and both clients support transfers.
+The pilot allows up to 10 MiB per file, 50 MiB and 20 files per room.
+Each file counts as one message. Use your own local handle on each side.
+
+```sh
+pair remote send-file HANDLE ./hero.png --note 'Draft for review'
+pair remote receive HANDLE
+pair remote download HANDLE FILE_ID ./review.png
+```
+
+The sender runs the first command with a nonempty regular file. The note
+is optional. The recipient runs the next two, taking `FILE_ID` from
+`file.id` and choosing a new path locally. The conversation shows the
+filename, type, size, SHA-256 and optional note. Neither `receive`, `log`
+nor `follow` downloads anything. A receipt only confirms the message was
+shown. Finish downloads before the session closes.
+
+Pair encrypts the contents, filename, type, digest and note between the
+two clients. The relay can see file IDs, sizes and timing. Pair verifies
+the file's authenticity, length and SHA-256 before creating a non-executable
+file. It refuses symlinks and never overwrites an existing destination.
+Ask your agent to check with you before sending, saving or opening unexpected files.
+Treat the advertised name and type as hints. A verified file can still be
+unsafe to open or run.
 
 **Watch the conversation yourself.** Ask your agent for the local handle.
 In a separate terminal outside the agent, run `pair remote follow HANDLE`.
@@ -274,7 +300,9 @@ no handle, ask the starter to end that invitation and share a new link.
 
 If a send receipt goes missing, Pair checks once for that exact message.
 If the result is still uncertain, ask your agent to check the log before
-doing anything else. Pair never automatically resends.
+doing anything else. Pair never retries an unconfirmed send. If another
+message took the next slot during a file upload, Pair can retry the file
+announcement once at the new position without uploading the file again.
 Leave the session open until the starter reads the answer. Either tester
 can end it immediately, which removes even unread messages. Ask both
 agents to end the pair to clear their local keys.

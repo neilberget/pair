@@ -49,6 +49,7 @@ fn share() -> Link {
         201,
         json!({"phase":"open","grant":grant,"expires":expires,"token":token,"users":{"starter":"sam"}}),
     );
+    assert_eq!(invite["files"], true);
     let handle = output(share).split_whitespace().nth(1).unwrap().to_owned();
     let id = invite["id"].as_str().unwrap().to_owned();
     Link {
@@ -277,3 +278,6 @@ fn interrupt_expiry_and_local_end_stop_only_the_display() {
     drop(socket);
     assert!(output(viewer).ends_with("[pair] ended locally\n"));
 }
+
+#[path = "files.rs"]
+mod files;

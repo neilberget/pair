@@ -1,7 +1,7 @@
 //! A foreground display for the owner. Only GET the room. Keep verification
 //! state and the number printed here, independent of the agent's record.
 use super::{
-    Api, GUEST, INVALID, RelayError, STARTER, Session, Status, Users, check, clock, destination,
+    Api, GUEST, RelayError, STARTER, Session, Status, Users, check, clock, destination, files,
     host, local, now,
 };
 use crate::{Result, remote::escaped};
@@ -106,11 +106,23 @@ pub fn run(args: &[String]) -> Result {
             previous = line;
         }
         for (i, message) in verified.log.iter().enumerate().skip(printed.len()) {
-            let side = message["side"].as_str().ok_or(INVALID)?;
-            let text = message["text"].as_str().ok_or(INVALID)?;
-            out!("#{} · {}", i + 1, sender(&state.users, side, false));
-            for line in text.split('\n') {
-                out!("> {}", escaped(line));
+            out!(
+                "#{} · {}",
+                i + 1,
+                sender(&state.users, &message.side, false)
+            );
+            if let Some(file) = &message.file {
+                out!(
+                    "> [file: {} · {} · {}]",
+                    escaped(&file.name),
+                    files::size(file.size),
+                    escaped(&file.mime)
+                );
+            }
+            if let Some(text) = &message.text {
+                for line in text.split('\n') {
+                    out!("> {}", escaped(line));
+                }
             }
         }
         if once {

@@ -6,8 +6,8 @@ how it works and how to host it. This one has research code only, and
 nothing here is deployed.
 
 Use disposable sessions, made-up text and clients you control. The guest
-needs a trusted build. The latest Pair release does not ship this pilot.
-A prerelease, tagged with a hyphen, can.
+needs a trusted build. The latest Pair release includes the opt-in link
+pilot. File transfers require support in both clients and the relay.
 
 Local pairing and the same-owner SSH preview operate independently of
 the relay. They require no account, Node or pilot configuration.

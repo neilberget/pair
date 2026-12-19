@@ -26,8 +26,42 @@ pub(super) fn reply(
     status: u16,
     body: Value,
 ) -> Value {
+    let Request {
+        mut stream,
+        target,
+        bytes,
+        ..
+    } = request(listener, path, bearer, identity);
+    assert_eq!(target, path);
+    let text = body.to_string();
+    let retry = if status == 429 {
+        "Retry-After: 37\r\n"
+    } else {
+        ""
+    };
+    write!(stream, "HTTP/1.1 {status} Test\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+pub(super) struct Request {
+    pub stream: std::net::TcpStream,
+    pub target: String,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) fn request(
+    listener: &TcpListener,
+    path: &str,
+    bearer: Option<&str>,
+    identity: Option<&str>,
+) -> Request {
     let start = Instant::now();
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -46,7 +80,10 @@ pub(super) fn reply(
         .unwrap();
     let mut reader = BufReader::new(&stream);
     let mut lines = reader.by_ref().lines().map(Result::unwrap);
-    assert_eq!(lines.next().unwrap(), format!("{path} HTTP/1.1"));
+    let line = lines.next().unwrap();
+    let target = line.strip_suffix(" HTTP/1.1").unwrap().to_owned();
+    assert!(target.starts_with(path), "{target} instead of {path}");
+    let mut content_type = None;
     let mut length = None;
     let mut auth = None;
     let mut account = None;
@@ -57,6 +94,7 @@ pub(super) fn reply(
             "authorization" => assert!(auth.replace(value.to_owned()).is_none()),
             "pair-identity" => assert!(account.replace(value.to_owned()).is_none()),
             "origin" | "sec-fetch-site" => panic!("unexpected browser header {header}"),
+            "content-type" => content_type = Some(value.to_owned()),
             "content-length" => length = Some(value.parse::<usize>().unwrap()),
             _ => (),
         }
@@ -65,13 +103,11 @@ pub(super) fn reply(
     assert_eq!(account.as_deref(), identity);
     let mut bytes = vec![0; length.unwrap_or_default()];
     reader.read_exact(&mut bytes).unwrap();
-    let text = body.to_string();
-    let retry = if status == 429 { "Retry-After: 37\r\n" } else { "" };
-    write!(stream, "HTTP/1.1 {status} Test\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
-    if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
+    Request {
+        stream,
+        target,
+        content_type,
+        bytes,
     }
 }
 

@@ -4,6 +4,7 @@
 mod api;
 mod codes;
 mod crypto;
+mod files;
 pub(super) mod follow;
 mod local;
 pub(super) mod login;
@@ -238,7 +239,7 @@ struct Session {
     #[serde(default)]
     verified_only: bool,
     // Guest pins its own identity at join. Starter pins one specific decision
-    // before posting acceptance. A relay's phase alone never authorizes text.
+    // before posting acceptance. A relay's phase alone never authorizes a send.
     approved: Option<Guest>,
     // Remember only authenticated box hashes. Rollbacks or rewritten history
     // must not authorize a send at an already-used message index.
@@ -315,6 +316,7 @@ fn host(origin: &str) -> &str {
 struct Limits {
     session_ttl_ms: u64,
     max_messages: usize,
+    files: Option<files::Limits>,
 }
 
 impl Default for Limits {
@@ -323,16 +325,26 @@ impl Default for Limits {
         Self {
             session_ttl_ms: 15 * 60_000,
             max_messages: 40,
+            files: None,
         }
     }
 }
 
 impl Limits {
     fn validate(&self) -> Result {
+        if let Some(files) = &self.files {
+            files.validate()?;
+        }
         check(
             (60_000..=MAX_SESSION_MS).contains(&self.session_ttl_ms)
                 && (1..=MAX_MESSAGES).contains(&self.max_messages),
         )
+    }
+
+    fn files(&self) -> Result<&files::Limits> {
+        self.files.as_ref().ok_or_else(|| {
+            "file transfers are unavailable in this room. Both agents and the relay must support files".into()
+        })
     }
 
     // The duration the user agrees to must be exact, even for partial minutes.
@@ -359,6 +371,9 @@ impl Limits {
             self.duration(),
             self.messages()
         );
+        if let Some(files) = &self.files {
+            files.show();
+        }
     }
 }
 
@@ -397,9 +412,19 @@ impl Issued {
     }
 }
 
+#[derive(Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Text,
+    File,
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     side: String,
+    #[serde(default)]
+    kind: Kind,
     #[serde(rename = "box")]
     ciphertext: String,
 }
@@ -496,7 +521,7 @@ fn open(profile: &api::Profile, action: Start<'_>) -> Result<Opened> {
             GUEST,
             format!("{id}/join"),
             grant,
-            json!({"name":ALIAS, "key":public, "proof":proof, "limits":true}),
+            json!({"name":ALIAS, "key":public, "proof":proof, "limits":true, "files":true}),
             Some(guest),
         )
     } else {
@@ -530,7 +555,7 @@ fn open(profile: &api::Profile, action: Start<'_>) -> Result<Opened> {
         if let Some(old) = old {
             close(old)?;
         }
-        let mut body = json!({"id":public, "limits":true});
+        let mut body = json!({"id":public, "limits":true, "files":true});
         if verified_only {
             body["verified"] = json!(true);
         }
@@ -699,7 +724,39 @@ impl Opened {
 struct Verified {
     request: Option<String>,
     pipe: Option<Channel>,
-    log: Vec<Value>,
+    log: Vec<Message>,
+}
+
+#[derive(Serialize)]
+struct Message {
+    side: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<files::Meta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Unread<'a> {
+    n: usize,
+    #[serde(flatten)]
+    message: &'a Message,
+}
+
+impl Envelope {
+    fn open(&self, pipe: &Channel, i: usize, limits: &Limits) -> Result<Message> {
+        let side = self.side.clone();
+        let (file, text) = match self.kind {
+            Kind::Text => (None, Some(pipe.open(&side, i, &self.ciphertext)?)),
+            Kind::File => {
+                let mut file = pipe.open_file_meta(&side, i, &self.ciphertext)?;
+                file.validate(limits.files()?)?;
+                let note = file.note.take();
+                (Some(file), note)
+            }
+        };
+        Ok(Message { side, file, text })
+    }
 }
 
 impl Session {
@@ -753,14 +810,14 @@ impl Session {
                 pipe.verify(STARTER, state.starter_proof.as_deref().ok_or(INVALID)?)?;
                 check(state.messages.len() >= self.seen.len())?;
                 for (i, entry) in state.messages.iter().enumerate() {
-                    let text = pipe.open(&entry.side, i, &entry.ciphertext)?;
+                    let message = entry.open(&pipe, i, &state.limits)?;
                     let hash = box_hash(&entry.ciphertext);
                     if let Some(pin) = self.seen.get(i) {
                         check(*pin == hash)?;
                     } else {
                         self.seen.push(hash);
                     }
-                    verified.log.push(json!({"side":entry.side,"text":text}));
+                    verified.log.push(message);
                 }
                 // A tag that does not check out counts for nothing, and so
                 // does a relay that now offers an older one.
@@ -794,8 +851,14 @@ enum Action<'a> {
     Wait(Option<usize>),
     Receive,
     Accept(&'a str),
-    Send(String),
+    Send(Outgoing<'a>),
+    Download(&'a str, &'a str),
     Log,
+}
+
+enum Outgoing<'a> {
+    Text(String),
+    File(&'a str, Option<&'a str>),
 }
 
 // One session's record, held only for one step of one command.
@@ -837,12 +900,12 @@ fn destination(handle: &str, s: &Session) -> Result<(String, String)> {
 }
 
 // Whose messages a side waits for.
-fn theirs(side: &str) -> impl Fn(&Value) -> bool {
-    move |m| m["side"] != side
+fn theirs(side: &str) -> impl Fn(&Message) -> bool {
+    move |m| m.side != side
 }
 
-fn receipts(s: &Session, log: &[Value]) -> Option<String> {
-    let mine = |m: &&Value| m["side"] == s.side.as_str();
+fn receipts(s: &Session, log: &[Message]) -> Option<String> {
+    let mine = |m: &&Message| m.side == s.side;
     let sent = log.iter().filter(mine).count();
     let shown = log.iter().take(s.read).filter(mine).count();
     match (sent, shown) {
@@ -1033,6 +1096,112 @@ fn close(Held { file, s, id, origin }: Held) -> Result {
     file.remove()
 }
 
+impl Held {
+    fn send(
+        mut self,
+        api: &Api,
+        handle: &str,
+        state: Status,
+        verified: Verified,
+        message: Outgoing<'_>,
+    ) -> Result {
+        if state.phase != "connected" {
+            return Err("both users must approve before sending".into());
+        }
+        let mut index = verified.log.len();
+        let mut limit = state.limits.max_messages;
+        if index >= limit {
+            return Err("link message limit reached".into());
+        }
+        let pipe = verified.pipe.ok_or(INVALID)?;
+        let (mut encrypted, file) = match message {
+            Outgoing::Text(text) => (pipe.seal(index, &text)?, None),
+            Outgoing::File(path, note) => {
+                let limits = state.limits.files()?;
+                let (meta, data) = files::Meta::read(path, note, limits)?;
+                limits.available(&verified.log, meta.size)?;
+                // Check the metadata budget before spending any upload quota.
+                let encrypted = pipe.seal_file_meta(index, &meta)?;
+                let bytes = pipe.seal_file(&meta.id, &data)?;
+                api.upload(&self.id, &self.s.token, &meta, &bytes)?;
+                (encrypted, Some(meta))
+            }
+        };
+        let mut retry = file.as_ref();
+        loop {
+            let mut body = json!({"index":index,"box":encrypted});
+            if file.is_some() {
+                body["kind"] = json!("file");
+            }
+            match api.call::<Value>(&format!("{}/send", self.id), &self.s.token, Some(body)) {
+                Ok(result) if result["index"].as_u64() == Some(index as u64) => {
+                    self.s.seen.push(box_hash(&encrypted));
+                    break;
+                }
+                Err(RelayError::Conflict) if retry.is_some() => {
+                    // A peer may have sent while we uploaded. Only an explicit
+                    // conflict and a verified advance warrant one new box.
+                    let meta = retry.take().ok_or(INVALID)?;
+                    let fresh: Status = api.call(&self.id, &self.s.token, None)?;
+                    let latest = self.s.verify(&self.id, &fresh)?;
+                    if latest.log.len() <= index {
+                        return Err(RelayError::Conflict.into());
+                    }
+                    self.file.save(&self.s)?;
+                    if fresh.messages[index].ciphertext == encrypted {
+                        break;
+                    }
+                    index = latest.log.len();
+                    limit = fresh.limits.max_messages;
+                    if index >= limit {
+                        return Err("link message limit reached".into());
+                    }
+                    fresh.limits.files()?.available(&latest.log, meta.size)?;
+                    encrypted = latest.pipe.ok_or(INVALID)?.seal_file_meta(index, meta)?;
+                }
+                Err(RelayError::Unavailable | RelayError::Invalid) | Ok(_) => {
+                    // A lost reply can follow a committed POST. Read once, never
+                    // repost. A new count alone could be the peer's message.
+                    let stored = api.call::<Status>(&self.id, &self.s.token, None);
+                    let confirmed = stored.is_ok_and(|snapshot| {
+                        snapshot.messages.get(index).is_some_and(|entry| {
+                            entry.side == self.s.side && entry.ciphertext == encrypted
+                        }) && self.s.verify(&self.id, &snapshot).is_ok()
+                    });
+                    if !confirmed {
+                        return Err(format!(
+                            "send unconfirmed. Do not resend. Check pair remote log {handle}"
+                        ));
+                    }
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Do not advance shown. Messages that arrived during upload are unread.
+        self.s.active = now();
+        self.file
+            .save(&self.s)
+            .map_err(|_| "sent but could not save the receipt. Do not resend")?;
+        if let Some(meta) = file {
+            out!(
+                "sent file · {} of {limit} · {} · {} · {} · ID {}",
+                index + 1,
+                meta.name,
+                files::size(meta.size),
+                meta.mime,
+                meta.id
+            );
+        } else {
+            out!(
+                "sent · {} of {limit} · stored by relay. Leave open until read. pair remote status {handle} says when the other agent was shown it.",
+                index + 1
+            );
+        }
+        Ok(())
+    }
+}
+
 fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
     let mut relay = None;
@@ -1099,7 +1268,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 s.waiting = 0;
                 changed = true;
             }
-            // A wait that found text is followed by a log.
+            // A wait that found a message is followed by a log.
             if ready && matches!(action, Action::Wait(Some(_))) {
                 s.active = now();
                 changed = true;
@@ -1125,14 +1294,14 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                     .enumerate()
                     .skip(s.shown)
                     .filter(|(_, m)| theirs(&s.side)(m))
-                    .map(|(i, m)| json!({"n":i + 1, "side":m["side"], "text":m["text"]}))
+                    .map(|(i, message)| Unread { n: i + 1, message })
                     .collect();
                 s.shown = count;
                 s.waiting = 0;
                 s.active = now();
                 file.save(&s)?;
                 drop(file);
-                out!("{}", Value::Array(unread));
+                out!("{}", json!(unread));
                 acknowledge(api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
                 notice::again(handle);
             }
@@ -1143,6 +1312,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                     state.limits.messages()
                 );
                 out!("Session duration · {} from approval", state.limits.duration());
+                if let Some(files) = &state.limits.files {
+                    files.show();
+                }
                 let left = state.expires.saturating_sub(now()).div_ceil(1000);
                 let at = clock(state.expires);
                 if state.phase == "open" {
@@ -1198,7 +1370,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 s.active = now();
                 file.save(&s)?;
                 drop(file);
-                out!("{}", Value::Array(verified.log));
+                out!("{}", json!(verified.log));
                 if news {
                     acknowledge(api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
                 }
@@ -1206,43 +1378,22 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                     notice::again(handle);
                 }
             }
-            Action::Send(ref text) => {
+            Action::Send(message) => {
+                let room = Held {
+                    file,
+                    s,
+                    id,
+                    origin,
+                };
+                return room.send(api, handle, state, verified, message);
+            }
+            Action::Download(file_id, dest) => {
                 if state.phase != "connected" {
-                    return Err("both users must approve before sending".into());
+                    return Err("both users must approve before downloading".into());
                 }
-                if count >= limit {
-                    return Err("link message limit reached".into());
-                }
-                let encrypted = verified.pipe.ok_or(INVALID)?.seal(count, text)?;
-                let body = json!({"index":count,"box":encrypted});
-                match api.call::<Value>(&format!("{id}/send"), &s.token, Some(body)) {
-                    Ok(result) if result["index"].as_u64() == Some(count as u64) => {
-                        s.seen.push(box_hash(&encrypted));
-                    }
-                    Err(RelayError::Unavailable | RelayError::Invalid) | Ok(_) => {
-                        // A lost reply can follow a committed POST. Read once, never
-                        // repost. A new count alone could be the peer's message.
-                        let stored = api.call::<Status>(&id, &s.token, None);
-                        let confirmed = stored.is_ok_and(|snapshot| {
-                            snapshot.messages.get(count).is_some_and(|entry| {
-                                entry.side == s.side && entry.ciphertext == encrypted
-                            }) && s.verify(&id, &snapshot).is_ok()
-                        });
-                        if !confirmed {
-                            return Err(format!(
-                                "send unconfirmed. Do not resend. Check pair remote log {handle}"
-                            ));
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                s.active = now();
-                file.save(&s)
-                    .map_err(|_| "sent but could not save the receipt. Do not resend")?;
-                out!(
-                    "sent · {} of {limit} · stored by relay. Leave open until read. pair remote status {handle} says when the other agent was shown it.",
-                    count + 1
-                );
+                state.limits.files()?;
+                let pipe = verified.pipe.ok_or(INVALID)?;
+                return files::download(api, &id, &s.token, &pipe, &verified.log, file_id, dest);
             }
         }
         if timed_out {
@@ -1306,7 +1457,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
                     ALIAS.into()
                 };
                 out!(
-                    "Request access as {name}? Text only, up to 4 hours or 200 messages — exact limits shown after requesting. Ask before connecting."
+                    "Request access as {name}? Up to 4 hours or 200 messages — exact limits shown after requesting. Files are optional and never downloaded automatically. Ask before connecting."
                 );
                 Ok(())
             } else {
@@ -1330,7 +1481,12 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             existing(id, Action::Wait(Some(n)))
         }
         ("receive", [id]) => existing(id, Action::Receive),
-        ("send", [id]) => existing(id, Action::Send(message()?)),
+        ("send", [id]) => existing(id, Action::Send(Outgoing::Text(message()?))),
+        ("send-file", [id, path]) => existing(id, Action::Send(Outgoing::File(path, None))),
+        ("send-file", [id, path, flag, note]) if flag == "--note" => {
+            existing(id, Action::Send(Outgoing::File(path, Some(note))))
+        }
+        ("download", [id, file, dest]) => existing(id, Action::Download(file, dest)),
         ("log", [id]) => existing(id, Action::Log),
         ("end", [id]) => {
             let owner = identity()?;
@@ -1493,6 +1649,7 @@ mod tests {
         };
         let entry = |side: &str, ciphertext| Envelope {
             side: side.into(),
+            kind: Kind::Text,
             ciphertext,
         };
         let mut state = Status {
@@ -1532,7 +1689,17 @@ mod tests {
         assert_eq!(session.read, 3);
         // Nothing sent, nothing to say.
         session.side = GUEST.into();
-        assert!(receipts(&session, &[json!({"side":STARTER,"text":"question"})]).is_none());
+        assert!(
+            receipts(
+                &session,
+                &[Message {
+                    side: STARTER.into(),
+                    file: None,
+                    text: Some("question".into())
+                }]
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1595,13 +1762,15 @@ mod tests {
         session.approved = Some(guest());
         state.messages.push(Envelope {
             side: GUEST.into(),
+            kind: Kind::Text,
             ciphertext: b.seal(0, "first").unwrap(),
         });
         let log = session.verify(&id, &state).unwrap().log;
-        assert_eq!(log[0]["text"], "first");
+        assert_eq!(log[0].text.as_deref(), Some("first"));
         state.limits.max_messages = 1;
         state.messages.push(Envelope {
             side: GUEST.into(),
+            kind: Kind::Text,
             ciphertext: b.seal(1, "over the room limit").unwrap(),
         });
         assert!(session.verify(&id, &state).is_err());

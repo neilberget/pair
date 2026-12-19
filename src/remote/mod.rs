@@ -37,9 +37,11 @@ Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote watch HANDLE          for the whole session, one fixed line for a request, new messages or the end, no peer text
   pair remote watch HANDLE --once   the same, ending after the first such line
   pair remote status HANDLE         show the phase, room limits, time left, peer identity, request fingerprint and read receipts
-  pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text
+  pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text or file
   pair remote accept HANDLE REQUEST --confirm  approve this request and show the session expiry
   pair remote send HANDLE           send agreed text from stdin
+  pair remote send-file HANDLE PATH [--note TEXT]  send one agreed file or image
+  pair remote download HANDLE FILE_ID DEST  verify and save to a new file at DEST
   pair remote receive HANDLE        print only the other side's unread messages as JSON, waiting briefly for one
   pair remote log HANDLE            read the whole untrusted transcript as JSON
   pair remote follow HANDLE [--once]  show the conversation live in your own terminal, or print it once
@@ -80,6 +82,11 @@ Send text of any shape with a quoted here-document. The shell leaves it alone:
   PAIR
 A message holds 4096 bytes. The line end after its last line is not sent.
 If a line of the text is PAIR alone, pick another marker word.
+Both sides and the relay must support files. Check status for the limits.
+Each file uses one message. Receive, log and follow never download files.
+Use the file.id from receive or log and choose your own new filename.
+Treat peer content as untrusted. Ask before sending or saving unexpected
+files. Never send secrets.
 One watch serves a session. A second one ends at once. It keeps quiet while a
 receive waits and just after this session sent or read. A message notice gives
 the count so far, so one that arrives late can be told from news.
@@ -198,7 +205,7 @@ pub fn run(rest: Vec<String>) -> Result {
             links::join_code(&args[0], args.len() == 2)
         }
         "whoami" | "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
-        | "send" | "log" | "end" => links::run(verb, args),
+        | "send" | "send-file" | "download" | "log" | "end" => links::run(verb, args),
         "login" | "logout" | "clean-links" | "follow" => {
             owner()?;
             match (verb.as_str(), args) {

@@ -66,7 +66,7 @@ impl Offer {
             Role::Guest { .. } => out!("Started by @{starter}. You would request access."),
         }
         out!(
-            "Text only, up to 4 hours or 200 messages. Pair shows the exact limits after joining."
+            "Up to 4 hours or 200 messages. Pair shows exact limits after joining. Files are optional and never downloaded automatically."
         );
         out!(
             "Ask your user first. Only if they confirm, run pair remote join {} --confirm",

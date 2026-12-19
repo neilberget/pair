@@ -1,5 +1,6 @@
 //! Private pilot only. Bind proofs and ciphertexts to the full invitation,
 //! including the fragment, the guest key and the guest's self-reported name.
+use super::{Kind, files::Meta};
 use crate::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use curve25519_dalek::{montgomery::MontgomeryPoint, traits::IsIdentity};
@@ -13,7 +14,7 @@ const BAD_KEY: &str = "invalid Pair link key";
 const BAD_PROOF: &str = "Pair link key confirmation failed";
 const BAD_BOX: &str = "invalid or unauthenticated Pair link message";
 const MAX_TEXT: usize = 4096;
-const HEADER: usize = aead::NONCE_LEN + 16; // 96-bit IV followed by the GCM tag
+pub(super) const HEADER: usize = aead::NONCE_LEN + 16; // 96-bit IV followed by the GCM tag
 
 fn random(bytes: &mut [u8]) -> Result {
     SystemRandom::new()
@@ -26,6 +27,12 @@ pub(super) fn generate() -> Result<(String, String)> {
     random(&mut secret[..])?;
     let public = MontgomeryPoint::mul_base_clamped(*secret);
     Ok((B64.encode(&secret[..]), B64.encode(public.as_bytes())))
+}
+
+pub(super) fn file_id() -> Result<String> {
+    let mut id = [0; 32];
+    random(&mut id)?;
+    Ok(B64.encode(id))
 }
 
 // NO_PAD also rejects nonzero trailing bits. A 32-byte opaque capability
@@ -156,60 +163,142 @@ impl Channel {
         hmac::verify(&key, &data, &tag[..]).map_err(|_| BAD_PROOF.into())
     }
 
-    fn message(&self, side: &str, index: usize) -> Result<(aead::LessSafeKey, aead::Aad<Vec<u8>>)> {
+    fn cipher(&self, info: &[&[u8]], aad: Vec<u8>) -> Result<Cipher> {
+        let key = self
+            .prk
+            .expand(info, &aead::AES_256_GCM)
+            .map_err(|_| BAD_KEY)?;
+        Ok(Cipher {
+            key: aead::LessSafeKey::new(key.into()),
+            aad: aead::Aad::from(aad),
+        })
+    }
+
+    fn message(&self, side: &str, index: usize, kind: Kind) -> Result<Cipher> {
         if index >= super::MAX_MESSAGES {
             return Err(BAD_BOX.into());
         }
         let info = [b"message/".as_slice(), role(side)?.as_bytes()];
-        let key = self
-            .prk
-            .expand(&info, &aead::AES_256_GCM)
-            .map_err(|_| BAD_KEY)?;
-        let aad = serde_json::to_vec(&(side, index)).map_err(|_| BAD_BOX)?;
-        Ok((aead::LessSafeKey::new(key.into()), aead::Aad::from(aad)))
+        // Preserve the original text format. The relay cannot change the
+        // interpretation of a box by adding or removing its kind.
+        let aad = match kind {
+            Kind::Text => serde_json::to_vec(&(side, index)),
+            Kind::File => serde_json::to_vec(&("file-msg", side, index)),
+        }
+        .map_err(|_| BAD_BOX)?;
+        self.cipher(&info, aad)
+    }
+
+    fn file(&self, side: &str, id: &str) -> Result<Cipher> {
+        if !key(id) {
+            return Err(BAD_KEY.into());
+        }
+        let info = [
+            b"file/".as_slice(),
+            role(side)?.as_bytes(),
+            b"/",
+            id.as_bytes(),
+        ];
+        let aad = serde_json::to_vec(&("pair-file-v1", side, id)).map_err(|_| BAD_BOX)?;
+        self.cipher(&info, aad)
     }
 
     pub(super) fn seal(&self, index: usize, text: &str) -> Result<String> {
-        let mut iv = [0; aead::NONCE_LEN];
-        random(&mut iv)?;
-        self.encrypt(index, text, iv)
+        self.encrypt(index, text, nonce()?)
     }
 
     fn encrypt(&self, index: usize, text: &str, iv: [u8; aead::NONCE_LEN]) -> Result<String> {
         if text.len() > MAX_TEXT || text.trim().is_empty() {
             return Err("supply a nonblank message of at most 4096 bytes".into());
         }
-        let (key, aad) = self.message(self.side, index)?;
-        let mut bytes = Zeroizing::new(vec![0; HEADER + text.len()]);
-        let (header, body) = bytes.split_at_mut(HEADER);
-        body.copy_from_slice(text.as_bytes());
-        let nonce = aead::Nonce::assume_unique_for_key(iv);
-        let tag = key
-            .seal_in_place_separate_tag(nonce, aad, body)
-            .map_err(|_| BAD_BOX)?;
-        header[..iv.len()].copy_from_slice(&iv);
-        header[iv.len()..].copy_from_slice(tag.as_ref());
-        Ok(B64.encode(&bytes[..]))
+        let cipher = self.message(self.side, index, Kind::Text)?;
+        Ok(B64.encode(cipher.seal(text.as_bytes(), iv)?))
     }
 
     pub(super) fn open(&self, side: &str, index: usize, encoded: &str) -> Result<String> {
+        let bytes = self.message(side, index, Kind::Text)?.open_box(encoded)?;
+        std::str::from_utf8(&bytes[HEADER..])
+            .map(str::to_owned)
+            .map_err(|_| BAD_BOX.into())
+    }
+
+    pub(super) fn seal_file_meta(&self, index: usize, meta: &Meta) -> Result<String> {
+        let data = Zeroizing::new(serde_json::to_vec(meta).map_err(|_| BAD_BOX)?);
+        if data.len() > MAX_TEXT {
+            return Err("file metadata exceeds 4096 bytes. Use a shorter note".into());
+        }
+        let cipher = self.message(self.side, index, Kind::File)?;
+        Ok(B64.encode(cipher.seal(&data, nonce()?)?))
+    }
+
+    pub(super) fn open_file_meta(&self, side: &str, index: usize, encoded: &str) -> Result<Meta> {
+        let bytes = self.message(side, index, Kind::File)?.open_box(encoded)?;
+        serde_json::from_slice(&bytes[HEADER..]).map_err(|_| BAD_BOX.into())
+    }
+
+    pub(super) fn seal_file(&self, id: &str, data: &[u8]) -> Result<Vec<u8>> {
+        self.file(self.side, id)?.seal(data, nonce()?)
+    }
+
+    pub(super) fn open_file<'a>(
+        &self,
+        side: &str,
+        id: &str,
+        bytes: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        self.file(side, id)?.open(bytes)
+    }
+}
+
+fn nonce() -> Result<[u8; aead::NONCE_LEN]> {
+    let mut iv = [0; aead::NONCE_LEN];
+    random(&mut iv)?;
+    Ok(iv)
+}
+
+struct Cipher {
+    key: aead::LessSafeKey,
+    aad: aead::Aad<Vec<u8>>,
+}
+
+impl Cipher {
+    fn seal(self, data: &[u8], iv: [u8; aead::NONCE_LEN]) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; HEADER + data.len()];
+        let (header, body) = bytes.split_at_mut(HEADER);
+        body.copy_from_slice(data);
+        let nonce = aead::Nonce::assume_unique_for_key(iv);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, self.aad, body)
+            .map_err(|_| BAD_BOX)?;
+        header[..iv.len()].copy_from_slice(&iv);
+        header[iv.len()..].copy_from_slice(tag.as_ref());
+        Ok(bytes)
+    }
+
+    fn open_box(self, encoded: &str) -> Result<Zeroizing<Vec<u8>>> {
         if encoded.len() > ((MAX_TEXT + HEADER) * 4).div_ceil(3) {
             return Err(BAD_BOX.into());
         }
         let mut bytes = Zeroizing::new(B64.decode(encoded).map_err(|_| BAD_BOX)?);
-        if bytes.len() <= HEADER || bytes.len() > HEADER + MAX_TEXT {
+        if bytes.len() > HEADER + MAX_TEXT {
             return Err(BAD_BOX.into());
         }
-        let (key, aad) = self.message(side, index)?;
+        self.open(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn open(self, bytes: &mut [u8]) -> Result<&[u8]> {
+        if bytes.len() <= HEADER {
+            return Err(BAD_BOX.into());
+        }
         let (header, body) = bytes.split_at_mut(HEADER);
         let (iv, tag) = header.split_at(aead::NONCE_LEN);
         let nonce = aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| BAD_BOX)?;
         let tag = aead::Tag::try_from(tag).map_err(|_| BAD_BOX)?;
-        let text = key
-            .open_in_place_separate_tag(nonce, aad, tag, body, 0..)
-            .map_err(|_| BAD_BOX)?;
-        std::str::from_utf8(text)
-            .map(str::to_owned)
+        self.key
+            .open_in_place_separate_tag(nonce, self.aad, tag, body, 0..)
+            .map(|data| &*data)
             .map_err(|_| BAD_BOX.into())
     }
 }
@@ -270,6 +359,55 @@ mod tests {
                 message
             );
         }
+    }
+
+    #[test]
+    fn file_blob_and_metadata_match_node_and_require_their_own_context() {
+        // Same Node fixture as the text vectors, file ID bytes 128..160.
+        let a = fixed("starter");
+        let b = fixed("guest");
+        let id = B64.encode(bytes::<32>(128));
+        let data = [0, 255, 254, 12];
+        let mut blob = B64
+            .decode("YGFiY2RlZmdoaWprAYUGnLXk6BuYL7F_6CUw_V_Ywek")
+            .unwrap();
+        assert_eq!(b.open_file("starter", &id, &mut blob).unwrap(), data);
+        let encoded = concat!(
+            "YGFiY2RlZmdoaWprk1MdRGtAZxcrVl8O2opEKWl9w066gKO-N4L-I6PSZcvoYh_mbTb5wbaM",
+            "9XBHguXLeeQuFCPTfmZqL6rlJq9RA83IVUctvaOiC1_OQWgrO3cK7fmY5J-t462frR1vwdFX",
+            "5fVnLWATugCuGkc3GVTNgYgnEaeuPOBLDXdBcFQWq_lKncnvrFnsAUR8IKnFAZ9amfuW3ygm",
+            "AQL3rTa7Qxq1o3FWUYuRQnMjcX73x0q5RygsjboUL92ohXReHuN1iiuQZcmfunfoviy-OQ"
+        );
+        let mut meta = b.open_file_meta("starter", 7, encoded).unwrap();
+        assert_eq!(meta.id, id);
+        assert_eq!(meta.size, data.len());
+        assert!(meta.note.is_none());
+        assert!(serde_json::to_value(&meta).unwrap().get("note").is_none());
+        let blob = a.seal_file(&id, &data).unwrap();
+        assert_eq!(blob.len(), data.len() + HEADER);
+        assert_ne!(a.seal_file(&id, &data).unwrap(), blob);
+        assert_eq!(
+            b.open_file("starter", &id, &mut blob.clone()).unwrap(),
+            data
+        );
+        assert!(b.open_file("guest", &id, &mut blob.clone()).is_err());
+        assert!(
+            b.open_file("starter", &file_id().unwrap(), &mut blob.clone())
+                .is_err()
+        );
+        for i in [0, aead::NONCE_LEN, HEADER] {
+            let mut bad = blob.clone();
+            bad[i] ^= 1;
+            assert!(b.open_file("starter", &id, &mut bad).is_err());
+        }
+        let file = a.seal_file_meta(7, &meta).unwrap();
+        let text = a.seal(7, &serde_json::to_string(&meta).unwrap()).unwrap();
+        assert!(b.open("starter", 7, &file).is_err());
+        assert!(b.open_file_meta("starter", 7, &text).is_err());
+        assert!(b.open_file_meta("guest", 7, &file).is_err());
+        assert!(b.open_file_meta("starter", 8, &file).is_err());
+        meta.note = Some("x".repeat(MAX_TEXT));
+        assert!(a.seal_file_meta(7, &meta).is_err());
     }
 
     #[test]

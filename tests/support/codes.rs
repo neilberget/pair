@@ -85,7 +85,7 @@ impl Relay {
         );
         let id = body["id"].as_str().unwrap();
         assert_eq!(id.len(), 43);
-        assert_eq!(body, json!({"id":id,"verified":true,"limits":true}));
+        assert_eq!(body, json!({"id":id,"verified":true,"limits":true,"files":true}));
         id.into()
     }
 
@@ -130,6 +130,7 @@ impl Relay {
             }),
         );
         assert_eq!(body["limits"], true);
+        assert_eq!(body["files"], true);
         assert_eq!(body["name"], "Guest");
         body
     }

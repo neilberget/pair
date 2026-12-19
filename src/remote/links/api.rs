@@ -1,6 +1,12 @@
 //! One trusted HTTPS origin per link. A pasted URL cannot choose a
 //! destination, proxy, redirect or credential. Never print a response body.
-use super::{NO_PROFILE, creator, crypto::key, local, login::Login};
+use super::{
+    NO_PROFILE, creator,
+    crypto::{HEADER, key},
+    files::Meta,
+    local,
+    login::Login,
+};
 use crate::Result;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -8,6 +14,8 @@ use std::time::Duration;
 use ureq::{Agent, Body, http::Response, tls::TlsConfig};
 
 const DEFAULT_ORIGIN: Option<&str> = option_env!("PAIR_LINK_ORIGIN");
+const FILE_TIMEOUT: Duration = Duration::from_secs(60);
+const BINARY: &str = "application/octet-stream";
 
 pub(super) const CLOSED: &str = "link closed or expired. Use remote end to remove its local keys";
 
@@ -193,6 +201,59 @@ impl Api {
             .map_err(|_| RelayError::Unavailable.into())
     }
 
+    pub fn upload(&self, id: &str, token: &str, meta: &Meta, bytes: &[u8]) -> Result {
+        let response = self
+            .agent
+            .post(format!("{}/v2/{id}/files/{}", self.origin, meta.id))
+            .config()
+            .timeout_global(Some(FILE_TIMEOUT))
+            .build()
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", BINARY)
+            .send(bytes)
+            .map_err(|_| "file upload unconfirmed. No file message sent")?;
+        match response.status().as_u16() {
+            201 => {
+                let reply: Value = read(response)?;
+                if reply["id"] != meta.id || reply["size"] != meta.size {
+                    return Err(RelayError::Invalid.into());
+                }
+                Ok(())
+            }
+            409 | 413 => Err("file refused. Check the room's file limits".into()),
+            code => Err(file_error(code)),
+        }
+    }
+
+    pub fn download(&self, id: &str, token: &str, meta: &Meta) -> Result<Vec<u8>> {
+        let mut response = self
+            .agent
+            .get(format!("{}/v2/{id}/files/{}", self.origin, meta.id))
+            .config()
+            .timeout_global(Some(FILE_TIMEOUT))
+            .build()
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .map_err(|_| RelayError::Unavailable)?;
+        if response.status() != 200 {
+            return Err(file_error(response.status().as_u16()));
+        }
+        if response
+            .headers()
+            .get("content-type")
+            .is_none_or(|v| v != BINARY)
+        {
+            return Err(RelayError::Invalid.into());
+        }
+        let expected = meta.size + HEADER;
+        response
+            .body_mut()
+            .with_config()
+            .limit(expected as u64)
+            .read_to_vec()
+            .map_err(|_| "file download failed or exceeds the announced size".into())
+    }
+
     pub fn call<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -266,6 +327,17 @@ impl Api {
         } else {
             read(response)
         }
+    }
+}
+
+fn file_error(code: u16) -> String {
+    match code {
+        401 | 403 => RelayError::Refused.into(),
+        404 => "file or room unavailable on this relay".into(),
+        410 => RelayError::Closed.into(),
+        429 => RelayError::Busy.into(),
+        500..=599 => RelayError::Unavailable.into(),
+        _ => RelayError::Invalid.into(),
     }
 }
 
