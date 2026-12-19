@@ -25,7 +25,7 @@ pub(super) struct Login {
 
 impl Login {
     pub fn validate(&self) -> Result {
-        api::trusted(&self.origin)?;
+        api::validate_origin(&self.origin)?;
         if !token_ok(&self.token) || !name_ok(&self.user) {
             return Err("invalid sign-in. Run pair remote login again in your own terminal".into());
         }

@@ -24,7 +24,10 @@ use std::{
 const GUEST: &str = "guest";
 const STARTER: &str = "starter";
 const ALIAS: &str = "Guest";
-const INVALID: &str = "invalid or changed Pair link. Stop and request a fresh invitation";
+const INVALID: &str = "invalid or changed Pair link";
+const INVALID_INVITATION: &str =
+    "invalid or changed Pair link. Stop and request a fresh invitation";
+const INVALID_STARTER: &str = "invalid or changed starter link. Check the local handle. If you cannot reach the relay, the link expires on its own";
 const CONSENT: &str = "ask your own user first. Access requires an explicit --confirm";
 const NO_PROFILE: &str = "this computer can join a remote session. Starting needs a starter profile from whoever runs the relay, saved as ~/.config/pair/links.json, or a sign-in with pair remote login in your own terminal";
 const CLOCK: &str = "link time differs from the relay. Check your device clock before trying again";
@@ -259,10 +262,19 @@ impl Users {
 
     fn request_line(&self, origin: &str, request: &str) -> String {
         match &self.guest {
-            Some(name) => format!(
-                "Request {request} · @{name} · signed in to {}",
-                host(origin)
-            ),
+            Some(name) => {
+                // Both names come from this room on the same relay, even if
+                // the local sign-in has since changed.
+                let same = if self.starter.as_ref() == Some(name) {
+                    " (same account as yours)"
+                } else {
+                    ""
+                };
+                format!(
+                    "Request {request} · @{name} · signed in to {}{same}",
+                    host(origin)
+                )
+            }
             None => format!("Request {request} · Guest · identity unverified"),
         }
     }
@@ -384,16 +396,33 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
     } else {
         // Check our credential before giving up the old link. Recover the
         // original guest requirement under the same lock used to close it.
-        let credential = profile.starter()?;
-        if let Start::Again(handle) = action {
-            let old = held(handle, &owner, &api.origin)?;
+        let old = if let Start::Again(handle) = action {
+            let old = held(handle, &owner)?;
             if old.s.side != STARTER || old.s.approved.is_some() {
                 return Err(format!(
                     "only a starter's link without an accepted session can be shared again. Use pair remote end {handle}, then pair remote share"
                 ));
             }
             verified_only = old.s.verified_only;
-            close(&api, old)?;
+            if old.origin != api.origin {
+                let share = if verified_only {
+                    "share --verified"
+                } else {
+                    "share"
+                };
+                return Err(format!(
+                    "this link is on {}. The current relay is {}. The old link is unchanged. To switch relays, use pair remote end {handle}, then pair remote {share}",
+                    host(&old.origin),
+                    host(&api.origin)
+                ));
+            }
+            Some(old)
+        } else {
+            None
+        };
+        let credential = profile.starter()?;
+        if let Some(old) = old {
+            close(old)?;
         }
         let mut body = json!({"id":public});
         if verified_only {
@@ -493,6 +522,9 @@ fn start(profile: api::Profile, action: Start<'_>) -> Result {
                     "Shared {handle}{account}{only} · one request · expires at {}, in {left}",
                     clock(expires)
                 );
+                if login.is_none() {
+                    out!("Not signed in. The guest will see an unverified starter.");
+                }
                 out!(
                     "Give your user this whole line to send to their partner, who pastes it into their own coding agent:"
                 );
@@ -632,24 +664,39 @@ struct Held {
     file: Record,
     s: Session,
     id: String,
+    origin: String,
 }
 
-fn held(handle: &str, owner: &(String, String), origin: &str) -> Result<Held> {
+fn held(handle: &str, owner: &(String, String)) -> Result<Held> {
     let file = Record::open(handle)?;
     let s: Session = file.read()?;
     if s.owner != *owner {
         return Err("this link belongs to another agent session".into());
     }
-    check(api::participant(&s.token) && matches!(s.side.as_str(), STARTER | GUEST))?;
-    let (id, _) = invitation(origin, &s.url)?;
-    let id = id.to_owned();
-    let own_key = if s.side == STARTER {
-        &id
-    } else {
-        &s.approved.as_ref().ok_or(INVALID)?.key
+    let invalid = match s.side.as_str() {
+        STARTER => INVALID_STARTER,
+        GUEST => INVALID_INVITATION,
+        _ => return Err(INVALID.into()),
     };
-    check(handle == format!("l{}", fingerprint(own_key)))?;
-    Ok(Held { file, s, id })
+    // This private, owner-checked record was saved only after the URL
+    // matched the configured relay. A later sign-in may be elsewhere.
+    let (origin, _) = s.url.split_once("/join/").ok_or(invalid)?;
+    api::validate_origin(origin).map_err(|_| invalid)?;
+    let (id, _) = invitation(origin, &s.url).map_err(|_| invalid)?;
+    let own_key = if s.side == STARTER {
+        id
+    } else {
+        &s.approved.as_ref().ok_or(invalid)?.key
+    };
+    if !api::participant(&s.token) || handle != format!("l{}", fingerprint(own_key)) {
+        return Err(invalid.into());
+    }
+    Ok(Held {
+        file,
+        id: id.into(),
+        origin: origin.into(),
+        s,
+    })
 }
 
 // Whose messages a side waits for.
@@ -686,20 +733,23 @@ fn acknowledge(api: &Api, id: &str, token: &str, pipe: Option<&Channel>, seen: &
 /// of them, for an agent that is woken by a command that ends.
 fn watch(handle: &str, once: bool) -> Result {
     let owner = identity()?;
-    let api = Api::new(api::profile()?.origin().into());
-    let Some(_only) = held(handle, &owner, &api.origin)?.file.watcher()? else {
+    let Held { file, origin, .. } = held(handle, &owner)?;
+    let Some(_only) = file.watcher()? else {
         // Not on standard output: for some agents every line there is news.
         eprintln!("pair: already watching {handle}. That watch keeps running");
         return Ok(());
     };
+    drop(file);
+    let api = Api::new(origin);
     let started = Instant::now();
     let mut backoff = Duration::from_secs(1);
     let mut retries = [1, 2, 4].into_iter();
     loop {
         // Ended from this side. The keys are gone and nothing is left to tell.
-        let Ok(Held { file, mut s, id }) = held(handle, &owner, &api.origin) else {
+        let Ok(Held { file, mut s, id, origin }) = held(handle, &owner) else {
             return Ok(());
         };
+        check(origin == api.origin)?;
         // A starter without a decision watches for the one request. After
         // that, and for a guest, a watcher speaks of new peer messages.
         let messages = s.side == GUEST || s.approved.is_some();
@@ -812,13 +862,17 @@ fn watch(handle: &str, once: bool) -> Result {
     }
 }
 
-fn close(api: &Api, Held { file, s, id }: Held) -> Result {
+fn close(Held { file, s, id, origin }: Held) -> Result {
+    let api = Api::new(origin);
     let closed = api.call::<Value>(&format!("{id}/end"), &s.token, Some(json!({})));
     match closed {
         Ok(reply) => check(reply["phase"] == "ended")?,
         Err(RelayError::Closed) => (),
         Err(RelayError::Refused) => return Err(
-            "access refused. Closure unconfirmed. Keep the keys for now. The owner can later run pair remote clean-links".into()
+            "access refused. Closure unconfirmed. The link expires on its own. The owner can later run pair remote clean-links".into()
+        ),
+        Err(RelayError::Unavailable) => return Err(
+            "relay unavailable. Closure unconfirmed. Retry end when the relay is reachable. The link expires on its own".into()
         ),
         Err(e) => return Err(e.into()),
     }
@@ -827,11 +881,13 @@ fn close(api: &Api, Held { file, s, id }: Held) -> Result {
 
 fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
-    let api = Api::new(api::profile()?.origin().into());
+    let mut relay = None;
     let until = Instant::now() + Duration::from_secs(30);
     let mut backoff = Duration::from_secs(1);
     loop {
-        let Held { file, mut s, id } = held(handle, &owner, &api.origin)?;
+        let Held { file, mut s, id, origin } = held(handle, &owner)?;
+        let api = relay.get_or_insert_with(|| Api::new(origin.clone()));
+        check(origin == api.origin)?;
         let waits = matches!(action, Action::Wait(_) | Action::Receive);
         let state: Status = match api.call(&id, &s.token, None) {
             Err(RelayError::Unavailable | RelayError::Busy)
@@ -841,6 +897,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 sleep(backoff);
                 backoff = (2 * backoff).min(Duration::from_secs(8));
                 continue;
+            }
+            Err(RelayError::Unavailable) if s.side == STARTER => {
+                return Err("relay unavailable. Try again later. The link expires on its own".into());
             }
             result => result?,
         };
@@ -911,7 +970,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 file.save(&s)?;
                 drop(file);
                 out!("{}", Value::Array(unread));
-                acknowledge(&api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
+                acknowledge(api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
                 notice::again(handle);
             }
             Action::Status | Action::Wait(_) | Action::Receive => {
@@ -952,7 +1011,9 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 file.save(&s)?;
                 let result: Value = api.call(&format!("{id}/accept"), &s.token, Some(body))?;
                 check(result["phase"] == "connected")?;
+                let expires = result["expires"].as_u64().ok_or(INVALID)?;
                 out!("connected · {handle}");
+                out!("Session active until {}", clock(expires));
                 if notice::instructions(handle, false, file.watched()).is_err() {
                     out!("No background notice available. Use pair remote receive {handle}");
                 }
@@ -965,7 +1026,7 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 drop(file);
                 out!("{}", Value::Array(verified.log));
                 if news {
-                    acknowledge(&api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
+                    acknowledge(api, &id, &s.token, verified.pipe.as_ref(), &s.seen);
                 }
                 if state.phase == "connected" {
                     notice::again(handle);
@@ -1020,6 +1081,13 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
 
 pub(super) fn run(verb: &str, args: &[String]) -> Result {
     match (verb, args) {
+        ("whoami", []) => {
+            match api::login()? {
+                Some(login) => out!("@{} · signed in to {}", login.user, host(&login.origin)),
+                None => out!("Not signed in"),
+            }
+            Ok(())
+        }
         ("share", []) => start(api::profile()?, Start::Share),
         ("share", [flag]) if flag == "--verified" => start(api::profile()?, Start::Verified),
         ("share", [flag, id]) if flag == "--again" => start(api::profile()?, Start::Again(id)),
@@ -1028,7 +1096,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
             let text = input(512)?;
             let url = text.strip_suffix('\n').unwrap_or(&text);
             let url = url.strip_suffix('\r').unwrap_or(url);
-            let (_, grant) = invitation(profile.origin(), url)?;
+            let (_, grant) = invitation(profile.origin(), url).map_err(|_| INVALID_INVITATION)?;
             let until = deadline(grant)?;
             let left = until.saturating_sub(now()) / 1000;
             if left == 0 {
@@ -1082,8 +1150,7 @@ pub(super) fn run(verb: &str, args: &[String]) -> Result {
         ("log", [id]) => existing(id, Action::Log),
         ("end", [id]) => {
             let owner = identity()?;
-            let api = Api::new(api::profile()?.origin().into());
-            close(&api, held(id, &owner, &api.origin)?)?;
+            close(held(id, &owner)?)?;
             out!("ended · local keys removed");
             Ok(())
         }
@@ -1114,6 +1181,11 @@ mod tests {
         assert_eq!(
             users.request_line(origin, "ab12"),
             "Request ab12 · @sam · signed in to pair.example"
+        );
+        users.starter = Some("sam".into());
+        assert_eq!(
+            users.request_line(origin, "ab12"),
+            "Request ab12 · @sam · signed in to pair.example (same account as yours)"
         );
         users.guest = Some("sam\nconnected".into());
         assert!(users.validate().is_err());

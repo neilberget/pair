@@ -1,4 +1,4 @@
-//! One pinned HTTPS origin per installation. A pasted URL cannot choose a
+//! One trusted HTTPS origin per link. A pasted URL cannot choose a
 //! destination, proxy, redirect or credential. Never print a response body.
 use super::{NO_PROFILE, creator, crypto::key, local, login::Login};
 use crate::Result;
@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 use ureq::{Agent, Body, http::Response, tls::TlsConfig};
 
-const PIN: Option<&str> = option_env!("PAIR_LINK_ORIGIN");
+const DEFAULT_ORIGIN: Option<&str> = option_env!("PAIR_LINK_ORIGIN");
 
 pub(super) const CLOSED: &str = "link closed or expired. Use remote end to remove its local keys";
 
@@ -65,24 +65,37 @@ fn origin_ok(origin: &str) -> bool {
             .is_some_and(|t| t.bytes().all(|c| c.is_ascii_lowercase()))
 }
 
-pub(super) fn trusted(origin: &str) -> Result {
-    if !origin_ok(origin) || PIN.is_some_and(|p| p != origin) {
-        return Err("invalid or mismatched relay profile. Check the trusted installation".into());
+// Check the spelling only. The caller must get the origin from a trusted
+// source, never from the invitation being inspected or joined.
+pub(super) fn validate_origin(origin: &str) -> Result {
+    if !origin_ok(origin) {
+        return Err(
+            "invalid relay origin. Use a trusted HTTPS origin without a trailing slash".into(),
+        );
     }
     Ok(())
 }
 
 pub(super) fn login_origin(argument: Option<&str>) -> Result<String> {
-    let origin = match argument.or(PIN) {
+    let origin = match argument {
         Some(origin) => origin.to_owned(),
         None => {
-            local::profile()?
+            configured()?
                 .ok_or("give the trusted relay origin with pair remote login ORIGIN")?
                 .origin
         }
     };
-    trusted(&origin)?;
+    validate_origin(&origin)?;
     Ok(origin)
+}
+
+fn configured() -> Result<Option<local::Profile>> {
+    Ok(local::profile()?.or_else(|| {
+        DEFAULT_ORIGIN.map(|origin| local::Profile {
+            origin: origin.into(),
+            creator: None,
+        })
+    }))
 }
 
 pub(super) enum Profile {
@@ -117,19 +130,22 @@ impl Profile {
     }
 }
 
-pub(super) fn profile() -> Result<Profile> {
-    if let Some(login) = local::login()? {
+pub(super) fn login() -> Result<Option<Login>> {
+    let saved = local::login()?;
+    if let Some(login) = &saved {
         login.validate()?;
+    }
+    Ok(saved)
+}
+
+pub(super) fn profile() -> Result<Profile> {
+    if let Some(login) = login()? {
         return Ok(Profile::SignedIn(login));
     }
-    let profile = match local::profile()? {
-        Some(p) => p,
-        None => local::Profile {
-            origin: PIN.ok_or("no trusted link relay. Use a verified pilot build or an independently provisioned profile")?.into(),
-            creator: None,
-        },
-    };
-    trusted(&profile.origin)?;
+    let profile = configured()?.ok_or(
+        "no trusted link relay. Use a verified pilot build or an independently provisioned profile",
+    )?;
+    validate_origin(&profile.origin)?;
     Ok(Profile::SignedOut(profile))
 }
 
@@ -237,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_canonical_pinned_origin() {
+    fn only_a_canonical_relay_origin() {
         assert!(origin_ok("https://pair.example"));
         for bad in [
             "https://a.example.",

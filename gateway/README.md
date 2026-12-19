@@ -193,7 +193,7 @@ sign-in, and its starters use creation grants.
    that is woken by a command that ends uses `--once`. A watcher never
    approves anything or forwards guest text. If the link ends unused,
    by expiry or a withdrawn request, the watch says so in one fixed line,
-   and `pair remote share --again HANDLE` replaces it with a fresh link.
+   and `pair remote share --again HANDLE` replaces it on the same relay.
    `share`, `inspect` and `status` give the time a link expires. A missed notice can be checked with
    `pair remote status HANDLE`. The starter agent confirms the expected
    test with its user and uses the current request fingerprint in
@@ -201,7 +201,8 @@ sign-in, and its starters use creation grants.
    a particular request. It cannot identify the person. Status names a
    signed-in guest as `@name · signed in to` the relay's host, which is
    the relay's word for whose token came with the request, and any other
-   guest as unverified. The guest is shown the starter the same way. Pending status
+   guest as unverified. The guest is shown the starter the same way. The
+   request flags a match between the two accounts on this relay. Pending status
    shows how much time remains on the original invitation. Watch and
    wait retry temporary errors with increasing delays up to eight seconds
    within the existing polling window.
@@ -240,7 +241,7 @@ after `#`. Every request for a well-formed invitation receives the same
 static instructions, as a page or as plain text. They name the installer
 of one GitHub release. The relay serves no program, script, lookup or
 slot claim. Deploy the Worker after the release its page names exists.
-The client sends the grant as a credential to the pinned relay only. It
+The client sends the grant as a credential to the selected relay only. It
 cannot create rooms or authorize a different join. Both endpoints check
 key-confirmation proofs bound to the entire URL and the guest key. The
 starter also saves the approved key locally. Clients authenticate message
@@ -257,25 +258,29 @@ cleanup, without guarantees about the hosting provider's retention.
 
 ## Trusted builds and profiles
 
-A private build can pin its intended relay at compile time. Set
+A private build can supply a default relay at compile time. Set
 `PAIR_LINK_ORIGIN` to the exact trusted HTTPS origin, with no trailing
 slash, before `cargo build --release --locked --bin pair`. Such a guest
-build needs no profile or account. A runtime environment variable or an
-incoming link cannot override the pin. The release workflow pins the
-origin in the repository variable `PAIR_LINK_ORIGIN` when one is set.
+build needs no profile or account. The release workflow uses the repository
+variable `PAIR_LINK_ORIGIN` for this default. A runtime environment variable
+or incoming link cannot choose a relay.
 
-Otherwise the guest needs a separately provisioned, user-owned
+To use a different relay, the owner can run `pair remote login ORIGIN`
+for an independently trusted HTTPS origin or provision a user-owned
 `~/.config/pair/links.json` with mode 0600, containing an `origin` field.
-The starter also needs a `creator` field from the operator. The profile
-must match any compiled pin. Never put the operator file, management
-token or a real profile in a checkout, release or invitation.
+An unsigned starter also needs a `creator` field from the operator. Both
+`inspect` and `connect` check the link against the saved login, then the
+profile if there is no login, then the build default if neither exists.
+Each existing handle keeps its original relay. Never put the operator
+file, management token or a real profile in a checkout, release or invitation.
 
-On a relay that signs users in, `pair remote login` replaces the
-`creator` field. The owner runs it in a terminal of their own, never an
+On a relay that signs users in, the saved login takes precedence over the
+`creator` field. The owner runs `pair remote login` in a terminal of their own, never an
 agent, and approves the code it shows in a browser. The token is kept in
 `~/.config/pair/login.json`, mode 0600, with the origin it belongs to,
 and goes to that origin only. It comes before `links.json` when both are
-there. `pair remote logout` removes it and asks the relay to revoke it.
+there. `pair remote whoami` shows the account and relay offline.
+`pair remote logout` removes the login and asks the relay to revoke it.
 
 The operator issues a starter's `creator` value with `mintCreator` from
 `grants.mjs`, as shown under "Host it yourself" above. Creation credentials

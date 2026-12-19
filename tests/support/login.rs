@@ -8,6 +8,24 @@ use std::{
 };
 
 fn answer(listener: &TcpListener, path: &str, status: u16, body: Value) -> Value {
+    reply(
+        listener,
+        &format!("POST /oauth/{path}"),
+        None,
+        None,
+        status,
+        body,
+    )
+}
+
+fn reply(
+    listener: &TcpListener,
+    path: &str,
+    bearer: Option<&str>,
+    identity: Option<&str>,
+    status: u16,
+    body: Value,
+) -> Value {
     let start = Instant::now();
     let mut stream = loop {
         match listener.accept() {
@@ -28,30 +46,35 @@ fn answer(listener: &TcpListener, path: &str, status: u16, body: Value) -> Value
         .unwrap();
     let mut reader = BufReader::new(&stream);
     let mut lines = reader.by_ref().lines().map(Result::unwrap);
-    assert_eq!(
-        lines.next().unwrap(),
-        format!("POST /oauth/{path} HTTP/1.1")
-    );
+    assert_eq!(lines.next().unwrap(), format!("{path} HTTP/1.1"));
     let mut length = None;
+    let mut auth = None;
+    let mut account = None;
     for line in lines.take_while(|s| !s.is_empty()) {
-        let header = line.to_ascii_lowercase();
-        assert!(!header.starts_with("authorization:") && !header.starts_with("pair-identity:"));
-        if let Some(n) = header.strip_prefix("content-length:") {
-            length = Some(n.trim().parse::<usize>().unwrap());
+        let (header, value) = line.split_once(':').unwrap();
+        let value = value.trim();
+        match header.to_ascii_lowercase().as_str() {
+            "authorization" => assert!(auth.replace(value.to_owned()).is_none()),
+            "pair-identity" => assert!(account.replace(value.to_owned()).is_none()),
+            "content-length" => length = Some(value.parse::<usize>().unwrap()),
+            _ => (),
         }
     }
-    let mut bytes = vec![0; length.unwrap()];
+    assert_eq!(auth, bearer.map(|t| format!("Bearer {t}")));
+    assert_eq!(account.as_deref(), identity);
+    let mut bytes = vec![0; length.unwrap_or_default()];
     reader.read_exact(&mut bytes).unwrap();
     let text = body.to_string();
     write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 }
 
 #[test]
 fn device_login_polls_at_the_relays_pace_and_logout_always_removes_the_token() {
-    if option_env!("PAIR_LINK_ORIGIN").is_some() {
-        return;
-    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -112,6 +135,10 @@ fn device_login_polls_at_the_relays_pace_and_logout_always_removes_the_token() {
     assert!(begin.elapsed() >= Duration::from_secs(8));
     assert!(printed.contains(&format!("{origin}/device")) && printed.contains("ABCD-1234"));
     assert!(printed.contains("@sam"));
+    assert_eq!(
+        w.ok(CLAUDE, &["remote", "whoami"]),
+        format!("@sam · signed in to {origin}\n")
+    );
     let path = w.home.join(".config/pair/login.json");
     assert_eq!(mode(&path), 0o600);
     let saved = fs::read(&path).unwrap();
@@ -132,5 +159,274 @@ fn device_login_polls_at_the_relays_pace_and_logout_always_removes_the_token() {
         let printed = finish(logout);
         assert_eq!(printed.contains("relay confirmed"), status == 200);
         assert!(!path.exists());
+        assert_eq!(w.ok(CLAUDE, &["remote", "whoami"]), "Not signed in\n");
+    }
+    // With no explicit origin the owner's profile wins over a build default.
+    save(&w, "links", json!({"origin":origin}));
+    let login = start(&["remote", "login"]);
+    answer(&listener, "device", 403, json!({}));
+    let result = login.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot start sign-in"));
+    assert!(!path.exists());
+}
+
+fn save(w: &World, name: &str, profile: Value) {
+    let path = format!(".config/pair/{name}.json");
+    w.put(&path, &profile.to_string());
+    fs::set_permissions(w.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+// Use an agent that prints watch instructions rather than launching a watcher.
+fn agent(w: &World, args: &[&str], input: &str) -> Child {
+    let mut child = w
+        .command(CLAUDE, &["remote"])
+        .args(args)
+        .env("TZ", "UTC")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child
+}
+
+fn output(child: Child) -> String {
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn unsigned_share_and_bad_starter_records_give_starter_advice() {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", relay.local_addr().unwrap());
+    let w = World::new();
+    let key = "A".repeat(43);
+    let expires = now_ms() + 600_000;
+    let creator = format!("test.{expires}.{key}");
+    save(&w, "links", json!({"origin":origin, "creator":creator}));
+    let share = agent(&w, &["share"], "");
+    let invite = reply(
+        &relay,
+        "POST /v2/invite",
+        Some(&creator),
+        None,
+        201,
+        json!({
+            "phase":"open", "expires":expires, "token":format!("{key}.{key}"), "grant":format!("{expires}.{key}")
+        }),
+    );
+    let text = output(share);
+    assert!(text.contains("Not signed in. The guest will see an unverified starter."));
+    let handle = text
+        .strip_prefix("Shared ")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let path = w.state().join("links").join(format!("{handle}.json"));
+    let record = fs::read_to_string(&path).unwrap();
+    let id = invite["id"].as_str().unwrap();
+    for (verb, route) in [
+        ("status", format!("GET /v2/{id}")),
+        ("end", format!("POST /v2/{id}/end")),
+    ] {
+        let child = agent(&w, &[verb, handle], "");
+        reply(
+            &relay,
+            &route,
+            Some(&format!("{key}.{key}")),
+            None,
+            503,
+            json!({}),
+        );
+        let failure = child.wait_with_output().unwrap();
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("expires on its own"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    }
+    fs::write(
+        &path,
+        record.replace(&origin, "https://user@another.example"),
+    )
+    .unwrap();
+    for verb in ["status", "end"] {
+        let result = w.run(CLAUDE, &["remote", verb, handle]);
+        assert_ne!(result.code, 0);
+        assert!(result.err.contains("starter") && result.err.contains("expires on its own"));
+        assert!(!result.err.contains("request a fresh invitation") && !result.err.contains(&key));
+        assert!(path.exists());
+    }
+}
+
+#[test]
+fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", relay.local_addr().unwrap());
+    let starter = World::new();
+    let guest = World::new();
+    for w in [&starter, &guest] {
+        save(
+            w,
+            "login",
+            json!({"origin":origin, "user":"sam", "token":"first-login"}),
+        );
+    }
+    let expires = now_ms() + 600_000;
+    let key = "A".repeat(43);
+    let grant = format!("{expires}.{key}");
+    let a = format!("{key}.{key}");
+    let b = format!("{}A.{key}", "B".repeat(42));
+    let users = json!({"starter":"sam", "guest":"sam"});
+    let share = agent(&starter, &["share", "--verified"], "");
+    let invite = reply(
+        &relay,
+        "POST /v2/invite",
+        Some("first-login"),
+        None,
+        201,
+        json!({
+            "token":a, "phase":"open", "expires":expires, "grant":grant,
+            "users":{"starter":"sam"}, "verifiedOnly":true
+        }),
+    );
+    assert_eq!(invite["verified"], true);
+    let id = invite["id"].as_str().unwrap();
+    let url = format!("{origin}/join/{id}#{grant}");
+    let shared = output(share);
+    assert!(shared.contains(&url) && !shared.contains("Not signed in"));
+    let handle = shared.split_whitespace().nth(1).unwrap();
+    // A syntactically valid URL cannot select a relay for either command.
+    let untrusted = TcpListener::bind("127.0.0.1:0").unwrap();
+    untrusted.set_nonblocking(true).unwrap();
+    let wrong = url.replace(
+        &origin,
+        &format!("http://{}", untrusted.local_addr().unwrap()),
+    );
+    for args in [&["inspect"][..], &["connect", "--confirm"]] {
+        let result = agent(&guest, args, &wrong).wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("request a fresh invitation"));
+        assert_eq!(
+            untrusted.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    let connect = agent(&guest, &["connect", "--confirm"], &url);
+    let join = reply(
+        &relay,
+        &format!("POST /v2/{id}/join"),
+        Some(&grant),
+        Some("first-login"),
+        200,
+        json!({
+            "token":b,"phase":"pending","expires":expires,"users":users,"verifiedOnly":true
+        }),
+    );
+    let joined = output(connect);
+    let other = joined.split_whitespace().nth(2).unwrap();
+    let mut state = json!({
+        "phase":"pending","expires":expires,"users":users,"verifiedOnly":true,
+        "guest":{"key":join["key"], "name":join["name"]}, "guestProof":join["proof"], "messages":[]
+    });
+
+    // Neither a different sign-in nor an unreadable profile can reroute
+    // a participant token or prevent an existing session from finishing.
+    save(
+        &starter,
+        "login",
+        json!({"origin":"https://new.example","user":"new","token":"new-login"}),
+    );
+    save(&guest, "login", json!({}));
+    let again = starter.run(CLAUDE, &["remote", "share", "--again", handle]);
+    assert_ne!(again.code, 0);
+    assert!(again.err.contains(&origin) && again.err.contains("new.example"));
+    assert!(again.err.contains(&format!("end {handle}")) && again.err.contains("share --verified"));
+    let status = |token: &str, snapshot: &Value| {
+        reply(
+            &relay,
+            &format!("GET /v2/{id}"),
+            Some(token),
+            None,
+            200,
+            snapshot.clone(),
+        );
+    };
+    let post = |token: &str, action: &str, response| {
+        reply(
+            &relay,
+            &format!("POST /v2/{id}/{action}"),
+            Some(token),
+            None,
+            200,
+            response,
+        )
+    };
+    let watch = agent(&starter, &["watch", handle, "--once"], "");
+    status(&a, &state);
+    assert!(output(watch).contains("join request"));
+    let check = agent(&starter, &["status", handle], "");
+    status(&a, &state);
+    let pending = output(check);
+    let line = pending.lines().find(|s| s.starts_with("Request ")).unwrap();
+    assert!(line.ends_with(&format!(
+        "@sam · signed in to {origin} (same account as yours)"
+    )));
+    let request = line.split_whitespace().nth(1).unwrap();
+    let accept = agent(&starter, &["accept", handle, request, "--confirm"], "");
+    status(&a, &state);
+    let until = now_ms() + 900_000;
+    let accepted = post(&a, "accept", json!({"phase":"connected","expires":until}));
+    let expected = format!(
+        "until {:02}:{:02}",
+        until / 3_600_000 % 24,
+        until / 60_000 % 60
+    );
+    let connected = output(accept);
+    assert!(connected.starts_with(&format!("connected · {handle}\n")));
+    assert!(connected.contains(&expected));
+    state["phase"] = json!("connected");
+    state["starterProof"] = accepted["proof"].clone();
+    state["expires"] = json!(until);
+    let wait = agent(&guest, &["wait", other], "");
+    status(&b, &state);
+    assert!(output(wait).contains(&expected));
+    let send = agent(&starter, &["send", handle], "hello");
+    status(&a, &state);
+    let sent = post(&a, "send", json!({"index":0}));
+    assert!(output(send).contains("stored by relay"));
+    state["messages"] = json!([{"side":"starter","box":sent["box"]}]);
+    let receive = agent(&guest, &["receive", other], "");
+    status(&b, &state);
+    post(&b, "read", json!({}));
+    assert!(output(receive).contains("hello"));
+    let log = agent(&starter, &["log", handle], "");
+    status(&a, &state);
+    assert!(output(log).contains("hello"));
+    for (w, h, token) in [(&starter, handle, &a), (&guest, other, &b)] {
+        let end = agent(w, &["end", h], "");
+        post(token, "end", json!({"phase":"ended"}));
+        assert!(output(end).contains("local keys removed"));
+        assert!(!w.state().join("links").join(format!("{h}.json")).exists());
     }
 }

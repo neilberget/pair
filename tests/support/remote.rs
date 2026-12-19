@@ -35,22 +35,15 @@ fn owner_login_checks_the_origin_before_contacting_a_relay() {
             .output()
             .unwrap()
     };
-    let mut origins = vec!["http://pair.example", "https://pair.example/join/"];
-    if let Some(pin) = option_env!("PAIR_LINK_ORIGIN") {
-        origins.push(if pin == "https://other.example" {
-            "https://pair.example"
-        } else {
-            "https://other.example"
-        });
-    } else {
+    if option_env!("PAIR_LINK_ORIGIN").is_none() {
         let missing = invoke(&["remote", "login"]);
         assert!(!missing.status.success());
         assert!(String::from_utf8_lossy(&missing.stderr).contains("login ORIGIN"));
     }
-    for origin in origins {
+    for origin in ["http://pair.example", "https://pair.example/join/", "https://pair.example@elsewhere.example"] {
         let result = invoke(&["remote", "login", origin]);
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid or mismatched"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid relay origin"));
     }
     let logout = invoke(&["remote", "logout"]);
     assert!(logout.status.success());

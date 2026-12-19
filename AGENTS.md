@@ -112,9 +112,9 @@ scripts/dev-install.sh                         # build, install to ~/bin, link t
 
 The README's paste block always fetches the latest release, so a tag reaches new
 users at once. A tag with a hyphen, such as `v0.6.0-pilot.1`, makes a prerelease
-instead, which only people given its own installer address get. The build pins the
-link pilot's relay when the repository variable `PAIR_LINK_ORIGIN` is set. The
-compiler version is pinned in `.github/workflows/build.yml`.
+instead, which only people given its own installer address get. The build sets
+the default link relay when the repository variable `PAIR_LINK_ORIGIN` is set.
+The compiler version is pinned in `.github/workflows/build.yml`.
 
 ## Not done yet
 

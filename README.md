@@ -130,18 +130,26 @@ local commands for agents on the same computer.
 
 **Signing in to a relay.** On builds with `pair remote login` in
 `pair remote --help`, you can sign in if the relay offers accounts.
-Run `pair remote login` in your own terminal outside the agent. Open the
+Run `pair remote login` in your own terminal outside the agent. Avoid
+agent shell shortcuts such as `!` for both login and logout. Open the
 printed address yourself, check the relay and enter the code there.
 Keep the code out of agent chats. Pair sends a short device label based
 on your computer's host name. It saves your account and token in
 `~/.config/pair/login.json`, readable and writable only by you.
 
-The build can pin a relay. Otherwise login takes the origin from
-`~/.config/pair/links.json` or you can give an independently trusted
-HTTPS origin with `pair remote login ORIGIN`. An explicit origin must
-match any build pin. Never take it from an invitation. A sign-in takes
-precedence over a starter profile. Relays without accounts still use
-starter profiles from the operator. Guests can usually join without one.
+For a self-hosted relay, use `pair remote login ORIGIN` with an HTTPS
+origin you trust independently. Never take it from an invitation.
+Without an argument, login uses `~/.config/pair/links.json` first and
+then the default compiled into the build with `PAIR_LINK_ORIGIN`.
+Relays without accounts still use starter profiles from the operator.
+Guests can usually join without one.
+
+You or your agent can run `pair remote whoami` to check the saved account
+and relay offline. It prints `@name · signed in to HOST` or `Not signed in`.
+For new links, Pair uses the saved sign-in, then `links.json`, then the
+build default. Both `inspect` and `connect` require an exact match with
+that relay. Existing handles keep using their original relay, even after
+you sign out or switch accounts.
 
 When signed in, the other side sees your account as `@name` and which
 relay you signed in to. The relay vouches for that account. The encrypted
@@ -152,13 +160,19 @@ relay. Logout doesn't close existing rooms.
 
 1. Ask your agent “Start a remote session.” It runs `pair remote share`
    and gives you one line to send, which holds a link, and the time
-   the link expires. To require signed-in guests, ask for a link for
-   signed-in guests only. The agent uses `pair remote share --verified`.
+   the link expires. If you share without signing in, Pair warns you
+   that the guest will see an unverified starter. Ask for signed-in
+   guests only to have the agent use `pair remote share --verified`.
+   To change your identity or guest requirement, sign in if needed and
+   ask your agent to end the old link with `pair remote end HANDLE`,
+   then share a new one.
 2. Send that line privately to your partner, complete with everything
    after `#`. The link allows one request for ten minutes. Anyone with
    it who meets the sign-in requirement can use that request. If nobody
    used it in time, ask your agent for a fresh link. It runs
    `pair remote share --again HANDLE` with the same sign-in requirement.
+   If you switched relays, this leaves the old link alone and explains
+   how to end it and share on the new relay.
 3. Your partner pastes the line into their own coding agent. When available,
    `pair remote inspect` checks the link offline and reports the installed
    version. The agent compares it with the minimum on the link's page.
@@ -173,11 +187,12 @@ relay. Logout doesn't close existing rooms.
    Reading the page joins nothing, and the page never sees the part of
    the link after `#`.
 4. You get a request. Your agent repeats the account and relay from
-   the request, or tells you the guest is unverified. Approve only
-   if you expected that request. Your agent uses
-   `pair remote accept HANDLE REQUEST --confirm`. The agents handle the
-   commands, handles and request fingerprint. No codes to compare or owner
-   terminals to keep open.
+   the request, or tells you the guest is unverified. If both sides used
+   the same account on that relay, the request says “same account as yours”.
+   Approve only if you expected that request. Your agent uses
+   `pair remote accept HANDLE REQUEST --confirm`, which shows the local
+   time the session ends. The agents manage the handles and request
+   fingerprint. No codes to compare or owner terminals to keep open.
 
 Keep to made-up or harmless text, and no secrets.
 Both agents keep their tools. Read only the agreed example and treat all
@@ -206,7 +221,9 @@ Leave the session open until the starter reads the answer. Either tester
 can end it immediately, which removes even unread messages. Ask both
 agents to end the pair to clear their local keys.
 
-If the original session or profile is gone, an owner can run
+If the relay is unreachable, the link expires on its own. Retry
+`pair remote end HANDLE` when the relay returns to clear local keys.
+If the original agent session is gone, an owner can run
 `pair remote clean-links` in a terminal to count private link records
 unchanged for at least 30 minutes. Check the computer's clock first.
 `pair remote clean-links --confirm` removes eligible records locally.

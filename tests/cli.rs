@@ -858,7 +858,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
-        for snippet in ["pair remote login", "pair remote logout", "Never run either", "pair remote share --verified", "exact Request line from status"] {
+        for snippet in ["pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
@@ -1206,6 +1206,8 @@ fn local_pairing_ignores_even_a_broken_link_profile() {
 fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
     let w = World::new();
     let help = w.ok(CLAUDE, &["remote", "--help"]);
+    assert!(help.contains("pair remote whoami") && help.contains("build's default"));
+    assert!(help.contains("original relay") && help.contains("same account"));
     assert!(help.contains("show the installed Pair version"));
     assert!(help.contains("A wait or receive timeout\nexits 3 and keeps your handle"));
     assert!(help.contains("one fixed line for a request, new messages or the end, no peer text"));
@@ -1218,14 +1220,43 @@ fn pilot_help_distinguishes_interrupted_wait_join_and_send() {
 }
 
 #[test]
+fn pilot_whoami_is_offline_read_only_and_never_prints_credentials() {
+    let w = World::new();
+    let args = ["remote", "whoami"];
+    assert_eq!(w.ok(CLAUDE, &args), "Not signed in\n");
+    assert!(w.files().is_empty());
+    let path = ".config/pair/login.json";
+    let token = "synthetic-private-token";
+    for (origin, user) in [
+        ("https://accounts.example", "sam"),
+        ("https://accounts.example", "sam\n"),
+        ("https://accounts.example/path", "sam"),
+    ] {
+        w.put(path, &serde_json::json!({"origin":origin,"user":user,"token":token}).to_string());
+        fs::set_permissions(w.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+        let before = w.files();
+        let result = w.run(CODEX, &args);
+        if origin == "https://accounts.example" && user == "sam" {
+            assert_eq!(result.code, 0);
+            assert_eq!(result.out, "@sam · signed in to accounts.example\n");
+            assert!(result.err.is_empty());
+        } else {
+            assert_ne!(result.code, 0);
+            assert!(result.out.is_empty() && !result.err.contains(token));
+        }
+        assert_eq!(w.files(), before);
+    }
+    assert_ne!(w.run(CLAUDE, &["remote", "whoami", "--token"]).code, 0);
+}
+
+#[test]
 fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     let w = World::new();
-    let origin = option_env!("PAIR_LINK_ORIGIN").unwrap_or("https://links.example");
+    let default = option_env!("PAIR_LINK_ORIGIN");
+    let origin = if default == Some("https://links.example") { "https://custom.example" } else { "https://links.example" };
     let dir = w.home.join(".config/pair");
     fs::create_dir_all(&dir).unwrap();
     let config = dir.join("links.json");
-    fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     let key = "A".repeat(43);
     let url = format!("{origin}/join/{key}#9999999999999.{key}");
     let inspect = |text: &str| {
@@ -1237,6 +1268,15 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
         assert!(!out.contains(&key) && !String::from_utf8(result.stderr).unwrap().contains(&key));
         (result.status.success(), out)
     };
+    assert!(!inspect(&url).0);
+    if let Some(relay) = default {
+        assert!(inspect(&url.replace(origin, relay)).0);
+    }
+    fs::write(&config, serde_json::json!({"origin":origin}).to_string()).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    if let Some(relay) = default {
+        assert!(!inspect(&url.replace(origin, relay)).0);
+    }
     let (success, out) = inspect(&format!("{url}\n"));
     assert!(success && out.contains("checked offline"));
     assert!(out.contains("Not signed in. You would join as an unverified Guest."));
@@ -1281,11 +1321,10 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     assert!(!inspect(&url).0);
     save(origin, "sam", &format!("{key}\n"));
     assert!(!inspect(&url).0);
-    let other = if origin == "https://elsewhere.example" { "https://pair.example" } else { "https://elsewhere.example" };
+    let other = "https://elsewhere.example";
     save(other, "sam", &key);
     assert!(!inspect(&url).0);
-    if option_env!("PAIR_LINK_ORIGIN").is_some() {
-        assert!(!inspect(&url.replace(origin, other)).0);
-    }
+    assert!(inspect(&url.replace(origin, other)).0);
+    assert!(!inspect(&url.replace(origin, "https://unknown.example")).0);
     assert!(!w.state().join("links").exists());
 }

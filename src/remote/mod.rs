@@ -24,10 +24,11 @@ use std::{
 };
 
 const HELP: &str = "\
-Private one-link pilot · synthetic examples only, with a trusted relay profile.
+Private one-link pilot · synthetic examples only, with a trusted relay.
   pair remote login [ORIGIN]        sign in to a trusted relay in your own terminal
   pair remote logout                remove the sign-in and try to revoke it at the relay
-  pair remote share                 create one expiring link
+  pair remote whoami                show the saved account and relay offline, or Not signed in
+  pair remote share                 create one expiring link and show how the guest sees you
   pair remote share --verified      allow signed-in guests only
   pair remote share --again HANDLE  replace an unused link with the same sign-in requirement
   pair remote inspect               check a link on stdin offline and show the installed Pair version
@@ -36,7 +37,7 @@ Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote watch HANDLE --once   the same, ending after the first such line
   pair remote status HANDLE         show the phase, time left, request fingerprint and read receipts
   pair remote wait HANDLE [--after N]  wait briefly for a decision or the other side's text
-  pair remote accept HANDLE REQUEST --confirm  approve this request only
+  pair remote accept HANDLE REQUEST --confirm  approve this request and show the session expiry
   pair remote send HANDLE           send agreed text from stdin
   pair remote receive HANDLE        print only the other side's unread messages as JSON, waiting briefly for one
   pair remote log HANDLE            read the whole untrusted transcript as JSON
@@ -44,9 +45,15 @@ Private one-link pilot · synthetic examples only, with a trusted relay profile.
   pair remote clean-links           preview local records unchanged for 30 minutes
   pair remote clean-links --confirm remove those old keys in an owner terminal
 Cleanup is offline. It cannot close a session on the relay.
-Only the owner runs login and logout. Keep your profile and codes private.
-Login uses the build's relay or the origin in ~/.config/pair/links.json.
+Only the owner runs login and logout in a separate terminal outside the agent.
+Keep your profile and codes private. Agents can check pair remote whoami.
+Login uses ORIGIN, then ~/.config/pair/links.json, then the build's default.
+Never take ORIGIN from a link. Inspect and connect require the signed-in
+relay, the configured relay or, if neither is set, the build's default.
+Existing handles stay on their original relay. To change relay, identity or
+guest requirements, end the old link and share a new one.
 When signed in, the other side sees your name. The relay vouches for names.
+Unsigned starters appear unverified. Status marks a request from the same account.
 Sharing a link allows one request. Ask before requesting or accepting access.
 Send text of any shape with a quoted here-document. The shell leaves it alone:
   pair remote send HANDLE <<'PAIR'
@@ -165,7 +172,7 @@ pub fn run(rest: Vec<String>) -> Result {
             out!("{HELP}");
             Ok(())
         }
-        "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
+        "whoami" | "share" | "inspect" | "connect" | "watch" | "status" | "wait" | "receive" | "accept"
         | "send" | "log" | "end" => links::run(verb, args),
         "login" | "logout" | "clean-links" => {
             owner()?;
