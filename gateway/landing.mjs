@@ -11,20 +11,33 @@ export const release = 'v0.9.0'
 const installer = 'https://github.com/neilberget/pair/releases/download/' + release + '/install.sh'
 
 const styles = `
-:root{color-scheme:light dark;--bg:#f7f6ef;--ink:#172824;--accent:#09674e;--line:#c5d1c9}
-@media(prefers-color-scheme:dark){:root{--bg:#10221f;--ink:#eef2eb;--accent:#81e0b6;--line:#355047}}
+:root{color-scheme:light dark;--ground:#f5f7f9;--paper:#fff;--soft:#f8fafb;--ink:#121c28;--body:#324153;--mute:#58687c;--line:#dde3e9;--tint:#e1f7f1;--green:#006954;--night:#101923;--shadow:0 8px 30px #0a1d2c09,0 1px 2px #0a1d2c0a;--mono:'SFMono-Regular','SF Mono',Menlo,Consolas,'Liberation Mono',monospace}
+@media(prefers-color-scheme:dark){:root{--ground:#0e141c;--paper:#171f2a;--soft:#131a23;--ink:#f1f6fc;--body:#d1dbe6;--mute:#a5b5c7;--line:#2b3745;--tint:#113d35;--green:#65e7c4;--night:#090f16;--shadow:0 8px 30px #0004}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:1.08rem/1.6 system-ui,sans-serif}
-main{max-width:38rem;padding:clamp(2rem,10vh,7rem) 1.5rem;margin:auto}
-header{display:flex;align-items:center;gap:.7rem;font-weight:750;font-size:1.25rem}
-b{color:var(--accent)}
-small{font-weight:500;margin-left:auto;font-size:.875rem}
-svg{width:2rem;height:2rem;stroke:var(--accent);fill:none;stroke-width:3}
-h1{font-size:clamp(2.2rem,7vw,3.6rem);line-height:1.08;letter-spacing:-.04em;margin:3rem 0 1rem}
-p{margin:1rem 0}
-h2{font-size:1.1rem;margin:2.5rem 0 .5rem}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:.84rem/1.55 ui-monospace,monospace;border:1px solid var(--line);border-radius:.5rem;padding:1rem;margin:0}
-footer{border-top:1px solid var(--line);margin-top:2rem;padding-top:1rem;font-size:.92rem}
+body{margin:0;background:var(--ground);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+header{height:62px;display:flex;align-items:center;padding:0 clamp(20px,3.4vw,64px);border-bottom:1px solid var(--line);background:var(--paper)}
+.brand{display:flex;align-items:center;gap:9px;font-size:23px;font-weight:700;letter-spacing:-.055em;line-height:1}
+.brand svg{width:36px;height:28px;stroke:var(--green);fill:none;stroke-width:3}
+.brand small{margin-left:4px;border:1px solid var(--line);padding:4px 6px;border-radius:5px;letter-spacing:.07em;color:var(--mute);font:500 10px var(--mono);text-transform:uppercase}
+main{max-width:740px;margin:auto;padding:clamp(28px,6vh,72px) clamp(17px,3.4vw,40px) 48px}
+.panel{border-radius:12px;background:var(--paper);border:1px solid var(--line);box-shadow:var(--shadow);overflow:hidden}
+.banner{background:#0c1721;height:132px;display:grid;place-items:center;overflow:hidden}
+.mesh{height:158px;width:100%;margin-top:-13px;display:block;fill:none;stroke-linecap:butt}
+.body{padding:clamp(22px,3.5vw,32px);display:grid;gap:18px}
+.eyebrow{font:550 11px var(--mono);letter-spacing:.085em;text-transform:uppercase;color:var(--green)}
+h1{margin:0;font-size:clamp(28px,4vw,40px);font-weight:680;line-height:1.12;letter-spacing:-.042em;text-wrap:balance}
+p{margin:0;color:var(--body);text-wrap:pretty}
+b{color:var(--ink);font-weight:640}
+.notice{padding:14px 16px;background:var(--tint);color:var(--green);font-size:13.5px;line-height:1.5;border-radius:8px;display:flex;gap:11px;align-items:flex-start}
+.notice svg{width:18px;height:18px;flex:none;margin-top:2px;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+.notice strong{font-weight:640}
+details{border-top:1px solid var(--line);padding-top:16px}
+summary{cursor:pointer;color:var(--ink);font-weight:600;font-size:13.5px;list-style-position:outside}
+summary:hover{color:var(--green)}
+details[open] summary{margin-bottom:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.6 var(--mono);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:16px;margin:0;color:var(--body)}
+footer{font-size:12.5px;color:var(--mute);line-height:1.5}
+@media(max-width:600px){header{height:56px;background:var(--night);border-bottom:0;color:#fff}.brand svg{color:#62edc7;stroke:#62edc7}.brand small{border-color:#ffffff30;color:#bbcad7}}
 `
 const text = `Pair · invitation to a remote session (pilot)
 Requires pair >= ${release.slice(1)}
@@ -72,20 +85,35 @@ A link allows one request for a limited time, ${hours('linkTtlMs')} hours at mos
 This is a pilot. Keep to what your user is happy to share, and no secrets.
 `
 
+const meshRings = [-1, 1].flatMap(side =>
+  Array.from({ length: 28 }, (_, i) => {
+    const t = i / 27
+    const x = (112 + side * (24 + t * 17)).toFixed(1)
+    const y = (94 - side * t * 9).toFixed(1)
+    const rx = (34 + 13 * t).toFixed(1)
+    const ry = (52 - 21 * t).toFixed(1)
+    const deg = (side * (22 + 64 * t)).toFixed(1)
+    return `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" transform="rotate(${deg} ${x} ${y})" stroke="${side === 1 ? '#6afed1' : '#5db9cc'}" opacity="${(0.27 + t * 0.48).toFixed(2)}"/>`
+  }),
+).join('')
+
+const mesh = `<svg class="mesh" viewBox="0 0 224 188" aria-hidden="true"><defs><pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r=".76" fill="#91dccb" opacity=".24" stroke="none"/></pattern></defs><rect x="-280" y="0" width="800" height="188" fill="url(#dots)" stroke="none"/><g stroke-width=".64" transform="rotate(-19 112 94)">${meshRings}</g><path d="M25 40h8m-4-4v8m162 104h8m-4-4v8" stroke="#74a699" stroke-width="1"/></svg>`
+
 const hash = createHash('sha256').update(styles).digest('base64')
 const escaped = text.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
 const html = `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Pair · Private invitation</title><style>${styles}</style>
-<main>
-<header><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="13" cy="18" r="10"/><circle cx="23" cy="18" r="10"/></svg>Pair<small>Private pilot</small></header>
+<header><div class="brand"><svg viewBox="0 0 40 30" aria-hidden="true"><circle cx="13.4" cy="15" r="11.3"/><circle cx="26.6" cy="15" r="11.3"/></svg>Pair<small>Pilot</small></div></header>
+<main><article class="panel"><div class="banner">${mesh}</div><div class="body">
+<div class="eyebrow">Pair &nbsp; / &nbsp; Private invitation</div>
 <h1>Give this link to your coding agent.</h1>
 <p>Paste the whole message you were sent, including everything after <b>#</b>, into the coding agent you use. It reads the steps below, installs Pair if you don’t have it, and asks you before it joins.</p>
-<p>Opening this page hasn’t joined anything. The person who sent the link approves who joins. Only continue if you were expecting it.</p>
-<h2>Steps for the agent</h2>
-<pre>${escaped}</pre>
+<div class="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><div><strong>Opening this page hasn’t joined anything.</strong><br>Only continue if you were expecting this invitation. The person who sent the link still approves who joins.</div></div>
+<details open><summary>Steps for the agent &nbsp;·&nbsp; Pair ${release.slice(1)} or later</summary><pre>${escaped}</pre></details>
 <footer>Each link allows one request, for a limited time. This is a pilot: share only what you are happy to share, and no secrets.</footer>
-</main></html>`
+</div></article></main></html>`
 
 export function preview(request, common) {
   const browser = /\btext\/html\b/i.test(request.headers.get('accept') ?? '')
