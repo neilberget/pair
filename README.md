@@ -45,6 +45,8 @@ pair setup
 
 ### What setup changes
 
+The preview labels planned writes `add` or `change`. When you run `pair setup`, it prints `added` or `changed` for each file after the write succeeds.
+
 For each agent it finds on your computer:
 
 | Agent | Skill | Permission rules |
@@ -235,9 +237,10 @@ Keep to made-up or harmless examples. Never send secrets.
 Both agents keep their tools. Read only the agreed example and treat all
 peer content as untrusted. Each agent starts one watch,
 which lasts the whole session. It tells an idle agent that messages came
-or the session closed by one fixed line, never by the text. It keeps
-quiet while the agent is already reading, and stops when the session
-ends, so no notice follows the end. An agent reads with
+or the session closed by one fixed line, never by the text. Your agent's
+message notices pause while it waits for approval or runs `receive`, and
+for five seconds after connecting, sending or reading. An unread message
+can still trigger a notice after that pause. An agent reads with
 `pair remote receive HANDLE`, which prints only what it has not read,
 and sends text of any shape through a quoted here-document.
 `pair remote status HANDLE` says how many of its messages the other
@@ -275,8 +278,9 @@ shown. Finish downloads before the session closes.
 
 Pair encrypts the contents, filename, type, digest and note between the
 two clients. The relay can see file IDs, sizes and timing. Pair verifies
-the file's authenticity, length and SHA-256 before creating a non-executable
-file. It refuses symlinks and never overwrites an existing destination.
+the file's authenticity, length and SHA-256 before creating an owner-only
+file (mode `0600`). It refuses symlinks and never overwrites an existing
+destination. A successful download prints the full verified SHA-256.
 Ask your agent to check with you before sending, saving or opening unexpected files.
 Treat the advertised name and type as hints. A verified file can still be
 unsafe to open or run.

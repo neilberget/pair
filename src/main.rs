@@ -56,7 +56,9 @@ is typed into a terminal, so a message can never answer a permission prompt.
   pair agents            the agents pair knows, and how each is woken
   pair setup [--dry-run] [AGENT...]
                          give the agents on this computer the pair skill, and let
-                         them run the commands above except `more` without asking
+                         them run the commands above except `more` without asking.
+                         --dry-run previews changes. Setup reports successful writes
+                         as `added` or `changed`.
   pair setup --undo      take back what setup added
   pair remote --help     private link pilot or trusted sessions over your SSH tunnel.
                          Remote commands require separate approval.

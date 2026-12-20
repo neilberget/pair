@@ -916,6 +916,9 @@ fn setup_shows_then_adds_then_takes_back() {
 
     let plan = w.setup(&["--dry-run"]);
     assert_eq!(plan.code, 0, "{plan:?}");
+    assert!(plan.out.contains("skill: ~/.agents/skills/pair/SKILL.md\n    add\n"));
+    assert!(plan.out.contains("rules: ~/.codex/rules/pair.rules\n    add\n"));
+    assert!(plan.out.contains("settings.json, in permissions.allow\n    change\n"));
     for line in ["~/.claude/settings.json, in permissions.allow", "without asking: start, join, say, listen, log, status, end, agents\n",
         "Bash(pair COMMAND *)", "command(pair COMMAND)", "prefix_rule(pattern=[\"pair\", \"COMMAND\"], decision=\"allow\")", "~/.agents/skills/pair/SKILL.md", "Nothing has been changed yet."] {
         assert!(plan.out.contains(line), "{line}: {}", plan.out);
@@ -924,6 +927,9 @@ fn setup_shows_then_adds_then_takes_back() {
 
     let done = w.setup(&[]);
     assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.out.contains("skill: ~/.agents/skills/pair/SKILL.md\n    added\n"));
+    assert!(done.out.contains("rules: ~/.codex/rules/pair.rules\n    added\n"));
+    assert!(done.out.contains("settings.json, in permissions.allow\n    changed\n"));
     assert!(done.out.contains("need a restart") && done.out.contains("Pair with Codex and have it review"));
     let new = w.read(CLAUDE_SETTINGS);
     assert!(new.contains("            \"Bash(ls *)\",\n            \"Bash(pair start *)\",\n"), "{new}");
@@ -1106,7 +1112,9 @@ fn a_failed_setup_claims_nothing() {
     w.put(".claude/skills/pair/SKILL.md", "mine");
     let dir = w.home.join(".claude");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-    assert_eq!(w.setup(&[]).code, 1);
+    let failed = w.setup(&[]);
+    assert_eq!(failed.code, 1);
+    assert!(!failed.out.lines().any(|l| matches!(l.trim(), "added" | "changed")), "{failed:?}");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!w.home.join(".local/state/pair/setup.json").exists());
     assert_eq!(w.read(CLAUDE_SETTINGS), "{}");

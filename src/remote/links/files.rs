@@ -195,7 +195,7 @@ pub(super) fn download(
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o644)
+        .mode(0o600)
         .open(dest)
         .map_err(|e| format!("{DEST}: {e}"))?;
     if let Err(e) = file.write_all(plaintext).and_then(|_| file.sync_all()) {
@@ -208,11 +208,11 @@ pub(super) fn download(
         return Err(format!("could not save file: {e}"));
     }
     out!(
-        "Downloaded {} · {} · {} · SHA-256 {}… · saved to {}",
+        "Downloaded {} · {} · {} · SHA-256 {} · saved to {}",
         meta.name,
         size(meta.size),
         meta.mime,
-        &meta.sha256[..12],
+        meta.sha256,
         escaped(dest)
     );
     Ok(())

@@ -44,7 +44,7 @@ const CLOCK_SLACK_MS: u64 = 60_000;
 // What `wait` and `receive` exit with when nothing came in time. 1 is an error
 // and 2 bad usage.
 const TIMED_OUT: i32 = 3;
-// How long after this session's own send or read a watcher keeps quiet. An
+// How long after connecting, sending or reading a watcher keeps quiet. An
 // agent in the middle of an exchange reads for itself, and a notice then
 // would only arrive after the fact.
 const QUIET: u64 = 5000;
@@ -257,8 +257,8 @@ struct Session {
     // own tag over these exact messages. Never taken from the relay's word.
     #[serde(default)]
     read: usize,
-    // Until when a receive of this session is waiting, and when this session
-    // last sent or read. A watcher keeps quiet for both.
+    // Until when a wait or receive is in progress, and when this session
+    // last connected, sent or read. A watcher keeps quiet for both.
     #[serde(default)]
     waiting: u64,
     #[serde(default)]
@@ -1206,18 +1206,30 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
     let owner = identity()?;
     let mut relay = None;
     // The per-command timeout is independent of the room's lifetime.
-    let timeout = Instant::now() + Duration::from_secs(30);
+    let wait_time = Duration::from_secs(30);
+    let timeout = Instant::now() + wait_time;
+    // If the process exits mid-wait, the watcher resumes on its own.
+    let waiting_until = now() + wait_time.as_millis() as u64 + 1000;
+    let waits = matches!(action, Action::Wait(_) | Action::Receive);
     let mut until = timeout;
     let mut backoff = Duration::from_secs(1);
     loop {
         let Held { file, mut s, id, origin } = held(handle, &owner)?;
         let api = relay.get_or_insert_with(|| Api::new(origin.clone()));
         check(origin == api.origin)?;
-        let waits = matches!(action, Action::Wait(_) | Action::Receive);
+        // A guest waiting for approval can lose the race to the watcher if
+        // approval and the first message both arrive between status polls.
+        // A starter waiting for a request still needs the request notice.
+        let quiet_wait = waits && (s.side == GUEST || !matches!(action, Action::Wait(None)));
         let state: Status = match api.call(&id, &s.token, None) {
             Err(RelayError::Unavailable | RelayError::Busy)
                 if waits && Instant::now() + backoff < until =>
             {
+                // Even the first poll can fail. Cover the unlocked retry gap.
+                if quiet_wait && s.waiting < now() {
+                    s.waiting = waiting_until;
+                    file.save(&s)?;
+                }
                 drop(file);
                 sleep(backoff);
                 backoff = (2 * backoff).min(Duration::from_secs(8));
@@ -1249,10 +1261,8 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 _ => verified.log.iter().skip(s.shown).any(theirs(&s.side)),
             };
             if !ready && Instant::now() < timeout {
-                // While this session waits for text, the answer to its own
-                // command is the notice.
-                if !matches!(action, Action::Wait(None)) && s.waiting < now() {
-                    s.waiting = (now() + 31_000).min(state.expires);
+                if quiet_wait && s.waiting < now() {
+                    s.waiting = waiting_until.min(state.expires);
                     changed = true;
                 }
                 if changed {
@@ -1264,12 +1274,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 continue;
             }
             timed_out = !ready;
-            if s.waiting != 0 && !matches!(action, Action::Wait(None)) {
+            if quiet_wait && s.waiting != 0 {
                 s.waiting = 0;
                 changed = true;
             }
-            // A wait that found a message is followed by a log.
-            if ready && matches!(action, Action::Wait(Some(_))) {
+            // Leave time to start receive or log after a successful wait.
+            if ready && matches!(action, Action::Wait(_)) && state.phase == "connected" {
                 s.active = now();
                 changed = true;
             }
@@ -1357,6 +1367,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
                 let result: Value = api.call(&format!("{id}/accept"), &s.token, Some(body))?;
                 check(result["phase"] == "connected")?;
                 let expires = result["expires"].as_u64().ok_or(INVALID)?;
+                // Start the quiet period after the round trip. Approval is
+                // already pinned and acknowledged even if this save fails.
+                s.active = now();
+                if file.save(&s).is_err() {
+                    eprintln!("pair: connected, but the watcher may announce the first message early");
+                }
                 out!("connected · {handle}");
                 out!("Session active until {}", clock(expires));
                 state.limits.show();

@@ -115,8 +115,8 @@ fn add(dry: bool, only: &[String]) -> Result {
     let (mut changes, mut left, mut restart) = (0, 0, vec![]);
     let mut report = |what: &str, step: &Step, lines: &[String]| {
         let (verb, why) = match step {
-            Step::Write { old: None, .. } => ("add", String::new()),
-            Step::Write { .. } => ("change", String::new()),
+            Step::Write { old: None, .. } => (if dry { "add" } else { "added" }, String::new()),
+            Step::Write { .. } => (if dry { "change" } else { "changed" }, String::new()),
             Step::Same => ("already done", String::new()),
             Step::Leave(why) => ("LEFT ALONE", format!(": {why}")),
         };
@@ -151,10 +151,10 @@ fn add(dry: bool, only: &[String]) -> Result {
         } else {
             let file = same_folder.join("pair/SKILL.md");
             let step = own_file(&file, &skill(), &added)?;
-            report(&format!("skill: {}", tilde(&file)), &step, &[]);
             if !dry && let Step::Write { new, old } = &step {
                 added.own(&file, old.as_deref(), new)?;
             }
+            report(&format!("skill: {}", tilde(&file)), &step, &[]);
             seen.push(same_folder);
         }
 
@@ -176,13 +176,13 @@ fn add(dry: bool, only: &[String]) -> Result {
                     true => Step::Leave(format!("it is a link to {}", tilde(&file))),
                     false => own_file(&file, &text, &added)?,
                 };
-                report(&format!("rules: {shown}"), &step, &rules);
-                if !head.is_empty() && !matches!(step, Step::Same) {
-                    out!("      {}", head.trim_end());
-                }
                 if !dry && let Step::Write { new, old } = &step {
                     added.own(&file, old.as_deref(), new)?;
                     restart.push(a.name.as_str());
+                }
+                report(&format!("rules: {shown}"), &step, &rules);
+                if !head.is_empty() && !matches!(step, Step::Same) {
+                    out!("      {}", head.trim_end());
                 }
             }
             Some(place) => {
@@ -196,12 +196,11 @@ fn add(dry: bool, only: &[String]) -> Result {
                     Ok((_, m)) if m.is_empty() => (Step::Same, m),
                     Ok((new, m)) => (Step::Write { new, old }, m),
                 };
-                report(&format!("rules: {shown}, in {place}"), &step, &lines);
                 if !dry && let Step::Write { new, old } = &step {
                     let before = added.rules.get(&file).cloned();
                     let mut all = before.clone().map_or(vec![], |(_, rules)| rules);
                     all.retain(|r| !lines.contains(r));
-                    all.extend(lines);
+                    all.extend_from_slice(&lines);
                     added.rules.insert(file.clone(), (spot, all));
                     added.save()?;
                     if let Err(e) = write(&file, old.as_deref(), new, true) {
@@ -216,6 +215,7 @@ fn add(dry: bool, only: &[String]) -> Result {
                         restart.push(a.name.as_str());
                     }
                 }
+                report(&format!("rules: {shown}, in {place}"), &step, &lines);
             }
         }
         for c in conflicts(&file, s)? {

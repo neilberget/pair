@@ -109,9 +109,9 @@ impl Room {
         self.state["starterProof"] = accepted["proof"].clone();
     }
 
-    fn upload(&self, data: &[u8]) -> (String, Vec<u8>) {
+    fn upload(&self, token: &str, data: &[u8]) -> (String, Vec<u8>) {
         let path = format!("POST /v2/{}/files/", self.link.id);
-        let mut req = login::request(&self.link.relay, &path, Some(&self.token), None);
+        let mut req = login::request(&self.link.relay, &path, Some(token), None);
         let id = req.target.strip_prefix(&path).unwrap();
         assert_eq!(B64.decode(id).unwrap().len(), 32);
         assert_eq!(
@@ -135,6 +135,63 @@ impl Room {
         req.stream.write_all(data).unwrap();
         child
     }
+}
+
+#[test]
+fn watch_leaves_the_first_file_for_receive_after_approval() {
+    let mut r = Room::new();
+    let pending = r.state.clone();
+    let record = |w: &World, handle: &str| {
+        let path = w.state().join("links").join(format!("{handle}.json"));
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+    };
+    r.accept();
+    assert!(
+        record(&r.link.starter, &r.link.handle)["active"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Give the guest two pending snapshots. By the second GET the first
+    // poll has released the lock and the watcher could see a new message.
+    let wait = agent(&r.guest, &["wait", &r.other], "");
+    r.get(&r.token, &pending);
+    r.get(&r.token, &pending);
+    assert!(record(&r.guest, &r.other)["waiting"].as_u64().unwrap() > now_ms());
+    r.get(&r.token, &r.state);
+    assert!(output(wait).contains("connected"));
+    let guest = record(&r.guest, &r.other);
+    assert_eq!(guest["waiting"], 0);
+    assert!(guest["active"].as_u64().unwrap() > 0);
+
+    // Let the watcher poll before the agent can start its first receive.
+    r.link.starter.put("first.txt", "hello");
+    let send = r.starter(&["send-file", &r.link.handle, "first.txt"], "");
+    let (id, _) = r.upload(&r.link.token, b"hello");
+    let sent = r.post(&r.link.token, "send", 200, json!({"index":0}));
+    output(send);
+    r.state["messages"] = json!([{"side":"starter","kind":"file","box":sent["box"]}]);
+    let watch = r.guest(&["watch", &r.other]);
+    let receive = r.guest(&["receive", &r.other]);
+    assert_eq!(r.post(&r.token, "read", 200, json!({}))["count"], 1);
+    let messages: Value = serde_json::from_str(&output(receive)).unwrap();
+    assert_eq!(messages[0]["file"]["id"], id);
+    reply(
+        &r.link.relay,
+        &format!("GET /v2/{}", r.link.id),
+        Some(&r.token),
+        None,
+        410,
+        json!({}),
+    );
+    assert_eq!(
+        output(watch),
+        format!(
+            "Pair link · session closed · run pair remote end {}\n",
+            r.other
+        )
+    );
 }
 
 #[test]
@@ -197,7 +254,7 @@ fn files_are_announced_once_and_saved_only_on_explicit_verified_download() {
     assert!(question.get("kind").is_none());
     output(send);
     let send = r.guest(&["send-file", &r.other, ".hero.png", "--note", note]);
-    let (id, blob) = r.upload(data);
+    let (id, blob) = r.upload(&r.token, data);
     let first = r.post(&r.token, "send", 409, json!({}));
     assert_eq!(first["index"], 0);
     assert_eq!(first["kind"], "file");
@@ -274,13 +331,16 @@ fn files_are_announced_once_and_saved_only_on_explicit_verified_download() {
     refused(r.download(&id, &bad, "dest"), "exceeds the announced size");
     assert!(!home.join("dest").exists() && !home.join("missing").exists());
     let saved = output(r.download(&id, &blob, "dest"));
-    assert!(saved.contains(&sha[..12]) && saved.contains("saved to dest"));
+    assert!(
+        saved.contains(&format!("SHA-256 {sha} · saved to dest")),
+        "{saved}"
+    );
     refused(
         r.starter(&["download", handle, &id, "dest"], ""),
         "new file path",
     );
     assert_eq!(fs::read(home.join("dest")).unwrap(), data);
-    assert_eq!(mode(&home.join("dest")), 0o644);
+    assert_eq!(mode(&home.join("dest")), 0o600);
 }
 
 #[test]
@@ -290,7 +350,7 @@ fn maximum_file_and_lost_announcement_reply_do_not_cause_a_resend() {
     let data = vec![0xa5; 10 * 1024 * 1024];
     fs::write(r.guest.home.join("bytes"), &data).unwrap();
     let send = r.guest(&["send-file", &r.other, "bytes"]);
-    let (id, blob) = r.upload(&data);
+    let (id, blob) = r.upload(&r.token, &data);
     // Store the exact box, but lose the confirmation.
     let sent = r.post(&r.token, "send", 503, json!({}));
     assert_eq!(sent["kind"], "file");
