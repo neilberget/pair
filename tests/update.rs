@@ -242,7 +242,8 @@ fn check_up_to_date_equal_and_newer_local_never_downgrades() {
     assert_eq!(server.requests(), vec!["/releases/latest/download/install.sh"]);
 
     // Older release than local version (never downgrade)
-    for older in ["0.7.0", "0.8.0-pilot.5"] {
+    let older_pre = format!("{CURRENT}-pilot.5");
+    for older in ["0.0.1", older_pre.as_str()] {
         let mut routes = BTreeMap::new();
         routes.insert(
             "/releases/latest/download/install.sh".into(),
@@ -280,7 +281,7 @@ fn check_reports_newer_available_without_downloading_binary() {
     let mut routes = BTreeMap::new();
     routes.insert(
         "/releases/latest/download/install.sh".into(),
-        Reply::Ok(stamped_installer("0.9.0", &[(&dummy, platform_name())])),
+        Reply::Ok(stamped_installer("99.0.0", &[(&dummy, platform_name())])),
     );
     let server = MockServer::start(routes);
     let bin = Path::new(env!("CARGO_BIN_EXE_pair"));
@@ -289,31 +290,31 @@ fn check_reports_newer_available_without_downloading_binary() {
     assert_eq!(res.code, 0, "{:?}", res.err);
     assert_eq!(
         res.out.trim(),
-        format!("pair 0.9.0 is available (installed: {CURRENT}). Run pair update to install it.")
+        format!("pair 99.0.0 is available (installed: {CURRENT}). Run pair update to install it.")
     );
     assert_eq!(server.requests(), vec!["/releases/latest/download/install.sh"]);
 }
 
 #[test]
 fn full_update_replaces_binary_atomically_across_redirects_and_symlinks() {
-    let new_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'pair 0.9.0'\n  exit 0\nfi\nexit 1\n";
+    let new_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'pair 99.0.0'\n  exit 0\nfi\nexit 1\n";
     let new_sha = sha256_hex(new_script);
     let name = platform_name();
 
     let mut routes = BTreeMap::new();
     routes.insert(
         "/releases/latest/download/install.sh".into(),
-        Reply::Redirect("/releases/download/v0.9.0/install.sh".into()),
+        Reply::Redirect("/releases/download/v99.0.0/install.sh".into()),
     );
     routes.insert(
-        "/releases/download/v0.9.0/install.sh".into(),
-        Reply::Ok(stamped_installer("0.9.0", &[(&new_sha, name)])),
+        "/releases/download/v99.0.0/install.sh".into(),
+        Reply::Ok(stamped_installer("99.0.0", &[(&new_sha, name)])),
     );
     routes.insert(
-        format!("/releases/download/v0.9.0/{name}"),
-        Reply::Redirect("/assets/pair-0.9.0".into()),
+        format!("/releases/download/v99.0.0/{name}"),
+        Reply::Redirect("/assets/pair-99.0.0".into()),
     );
-    routes.insert("/assets/pair-0.9.0".into(), Reply::Ok(new_script.to_vec()));
+    routes.insert("/assets/pair-99.0.0".into(), Reply::Ok(new_script.to_vec()));
     let server = MockServer::start(routes);
 
     // Direct binary replacement
@@ -325,7 +326,7 @@ fn full_update_replaces_binary_atomically_across_redirects_and_symlinks() {
     let res = run_bin(&bin, &server.base_url(), &["update"]);
     assert_eq!(res.code, 0, "stderr: {}", res.err);
     assert!(
-        res.out.contains(&format!("Updated pair {CURRENT} -> 0.9.0 at {}", canonical.display())),
+        res.out.contains(&format!("Updated pair {CURRENT} -> 99.0.0 at {}", canonical.display())),
         "unexpected stdout: {}",
         res.out
     );
@@ -335,7 +336,7 @@ fn full_update_replaces_binary_atomically_across_redirects_and_symlinks() {
 
     let ver = Command::new(&bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
-    assert_eq!(String::from_utf8(ver.stdout).unwrap().trim(), "pair 0.9.0");
+    assert_eq!(String::from_utf8(ver.stdout).unwrap().trim(), "pair 99.0.0");
 
     // Replacement through a symlink updates the real target and preserves the symlink
     let sym_dir = TempDir::new("symlink");
@@ -348,23 +349,23 @@ fn full_update_replaces_binary_atomically_across_redirects_and_symlinks() {
     assert_eq!(res.code, 0, "stderr: {}", res.err);
     assert!(link_bin.is_symlink(), "symlink should be preserved");
     let ver = Command::new(&link_bin).arg("--version").output().unwrap();
-    assert_eq!(String::from_utf8(ver.stdout).unwrap().trim(), "pair 0.9.0");
+    assert_eq!(String::from_utf8(ver.stdout).unwrap().trim(), "pair 99.0.0");
     assert!(temp_files_in(real_bin.parent().unwrap()).is_empty());
 }
 
 #[test]
 fn sha256_mismatch_leaves_original_untouched() {
-    let bad_payload = b"#!/bin/sh\necho 'pair 0.9.0'\n";
+    let bad_payload = b"#!/bin/sh\necho 'pair 99.0.0'\n";
     let wrong_sha = "0".repeat(64);
     let name = platform_name();
 
     let mut routes = BTreeMap::new();
     routes.insert(
         "/releases/latest/download/install.sh".into(),
-        Reply::Ok(stamped_installer("0.9.0", &[(&wrong_sha, name)])),
+        Reply::Ok(stamped_installer("99.0.0", &[(&wrong_sha, name)])),
     );
     routes.insert(
-        format!("/releases/download/v0.9.0/{name}"),
+        format!("/releases/download/v99.0.0/{name}"),
         Reply::Ok(bad_payload.to_vec()),
     );
     let server = MockServer::start(routes);
@@ -388,8 +389,8 @@ fn invalid_version_output_or_exit_leaves_original_untouched() {
     for (label, script, expected_err) in [
         (
             "wrong-ver",
-            &b"#!/bin/sh\necho 'pair 0.8.9'\n"[..],
-            "expected \"pair 0.9.0\"",
+            &b"#!/bin/sh\necho 'pair 98.9.9'\n"[..],
+            "expected \"pair 99.0.0\"",
         ),
         (
             "bad-exit",
@@ -401,10 +402,10 @@ fn invalid_version_output_or_exit_leaves_original_untouched() {
         let mut routes = BTreeMap::new();
         routes.insert(
             "/releases/latest/download/install.sh".into(),
-            Reply::Ok(stamped_installer("0.9.0", &[(&sha, name)])),
+            Reply::Ok(stamped_installer("99.0.0", &[(&sha, name)])),
         );
         routes.insert(
-            format!("/releases/download/v0.9.0/{name}"),
+            format!("/releases/download/v99.0.0/{name}"),
             Reply::Ok(script.to_vec()),
         );
         let server = MockServer::start(routes);
@@ -466,17 +467,17 @@ fn redirect_policy_rejects_untrusted_host_and_loops() {
 
 #[test]
 fn readonly_directory_fails_cleanly_without_sudo() {
-    let new_script = b"#!/bin/sh\necho 'pair 0.9.0'\n";
+    let new_script = b"#!/bin/sh\necho 'pair 99.0.0'\n";
     let new_sha = sha256_hex(new_script);
     let name = platform_name();
 
     let mut routes = BTreeMap::new();
     routes.insert(
         "/releases/latest/download/install.sh".into(),
-        Reply::Ok(stamped_installer("0.9.0", &[(&new_sha, name)])),
+        Reply::Ok(stamped_installer("99.0.0", &[(&new_sha, name)])),
     );
     routes.insert(
-        format!("/releases/download/v0.9.0/{name}"),
+        format!("/releases/download/v99.0.0/{name}"),
         Reply::Ok(new_script.to_vec()),
     );
     let server = MockServer::start(routes);
