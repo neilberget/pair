@@ -33,6 +33,8 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   const escaped = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   assert.equal(/<pre>([^<]+)<\/pre>/.exec(html)[1], escaped)
   const [check, install, join] = text.split(/^[23]\. /m)
+  assert.match(check, new RegExp(`^Pair · invitation to a remote session \\(pilot\\)\\nRequires pair >= ${version.replaceAll('.', '\\.')}\\n`))
+  assert.match(check, /fetch the raw page itself as plain text \(Accept: text\/plain\)/)
   assert.match(check, /already ran pair remote inspect on this link, reuse that result/)
   assert.match(check, /standard input to pair remote inspect/)
   assert.doesNotMatch(check, /pair remote --help/)
@@ -53,8 +55,10 @@ test('a browser and an agent get the same passive steps, neither gets the URL or
   assert.doesNotMatch(join, /pair remote inspect/)
   assert.match(join, /request access as @name.*If signed out, .*as an unverified Guest/)
   assert.match(join, /sender's identity after you request access/)
-  // What an older Pair tells its user, and the most any room is given.
-  assert.match(join, /ends after 15 minutes or 40 messages unless Pair itself states other limits.*never more than 4 hours or 200 messages/)
+  // Lead with relay-set bounds and clarify older-client capping; repeat limits after connect.
+  assert.match(join, /Sessions allow up to 4 hours or 200 messages; exact limits appear after requesting \(older Pair versions cap rooms at 15 minutes and 40 messages\)\. File transfers are optional and never automatic\./)
+  assert.match(join, /tell your user the exact session limits it prints/)
+  assert.match(join, /Starter or Request line/)
   assert.match(join, /one request for a limited time, 2 hours at most\. The offline check says when/)
   assert.doesNotMatch(text + html, /ten minutes/)
   assert.match(join, /Ask your user once.*\n.*After a yes, .*pair remote connect --confirm/)
