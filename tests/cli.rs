@@ -861,7 +861,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         for snippet in ["pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
-        for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
+        for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "pair update --check", "pair update", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         assert!(skill.contains("Only the owner runs `pair remote follow HANDLE`"));
@@ -1414,4 +1414,30 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
     assert!(inspect(&url.replace(origin, other)).0);
     mismatch("https://unknown.example", other, "login.json");
     assert!(!w.state().join("links").exists());
+}
+
+#[test]
+fn update_help_flags_and_setup_exclusion() {
+    let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+    let help = w.ok(PLAIN, &["--help"]);
+    assert!(help.contains("pair update [--check]"));
+
+    for flag in ["-h", "--help"] {
+        let out = w.ok(PLAIN, &["update", flag]);
+        assert!(out.contains("pair update --check"));
+    }
+    w.fails(PLAIN, &["update", "--bogus"], "unknown option --bogus");
+    w.fails(PLAIN, &["update", "--check", "--check"], "use --check only once");
+    w.fails(PLAIN, &["update", "0.9.0"], "unexpected argument 0.9.0");
+
+    let plan = w.setup(&["--dry-run"]);
+    assert_eq!(plan.code, 0, "{plan:?}");
+    assert!(!plan.out.contains("update"), "dry-run must not allow pair update:\n{}", plan.out);
+
+    let applied = w.setup(&[]);
+    assert_eq!(applied.code, 0, "{applied:?}");
+    for file in [CLAUDE_SETTINGS, AGY_SETTINGS, ".codex/rules/pair.rules", ".grok/config.toml"] {
+        let text = w.read(file);
+        assert!(!text.contains("update"), "{file} must not allow pair update:\n{text}");
+    }
 }

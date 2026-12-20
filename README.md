@@ -41,7 +41,7 @@ pair setup
 `pair setup claude codex` does only those agents.
 </details>
 
-**Update:** ask an agent to "update pair to the latest", or paste the same text again. **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
+**Update:** run `pair update` (or `pair update --check` to only check), then `pair setup --dry-run` and `pair setup` to update the skill and rules; or ask an agent to "update pair to the latest". **Remove:** `pair setup --undo`, then delete the file `command -v pair` shows, and `~/.local/state/pair` if you don't want the conversations.
 
 ### What setup changes
 
@@ -56,7 +56,7 @@ For each agent it finds on your computer:
 | Grok | `~/.agents/skills/pair` | `[permission]` in `~/.grok/config.toml` |
 | Antigravity | `~/.agents/skills/pair` | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
 
-The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote` and `pair setup`.
+The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote`, `pair setup` and `pair update`.
 
 It only adds. Settings it can't read safely, and files it didn't write, are left alone and named. It keeps a copy of each settings file it changes next to it (`.before-pair`), and `--undo` removes only what it added. The rules allow the name `pair`, so setup first checks that the name leads to this program.
 

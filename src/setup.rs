@@ -17,7 +17,7 @@ use crate::agents::{self, Agent, Setup, fill};
 use crate::store::{self, at};
 use crate::{Args, Result, env};
 
-/// Leave remote authorization, the budget, setup and bare pair to the user.
+/// Leave remote authorization, the budget, setup, update and bare pair to the user.
 const VERBS: [&str; 8] = ["start", "join", "say", "listen", "log", "status", "end", "agents"];
 
 const SKILL: &str = include_str!("../skill/pair/SKILL.md");

@@ -18,6 +18,7 @@ mod remote;
 mod rex;
 mod setup;
 mod store;
+mod update;
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -60,6 +61,7 @@ is typed into a terminal, so a message can never answer a permission prompt.
                          --dry-run previews changes. Setup reports successful writes
                          as `added` or `changed`.
   pair setup --undo      take back what setup added
+  pair update [--check]  check for or install the latest release of pair
   pair remote --help     private link pilot or trusted sessions over your SSH tunnel.
                          Remote commands require separate approval.
 
@@ -764,6 +766,7 @@ fn run(args: Vec<String>) -> Result {
         }
         Some("agents") => list_agents(),
         Some("setup") => setup::run(options(rest)?),
+        Some("update") => update::run(rest),
         Some("-V" | "--version") => {
             out!("pair {}", env!("CARGO_PKG_VERSION"));
             Ok(())
