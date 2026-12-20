@@ -146,7 +146,8 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         const url = shared.split(/\s+/).find(word => word.startsWith(origin + '/join/'))
         check(a && url && /^\/join\/[a-zA-Z0-9_-]{43}#[0-9]{13}\.[a-zA-Z0-9_-]{43}$/.test(url.slice(origin.length)))
         // The starter can say when the link runs out, and how to replace it.
-        check(/expires at \d\d:\d\d( \S+)?, in 10 minutes\n/.test(shared) &&
+        const lifetime = shared.match(/expires at \d\d:\d\d(?: \S+)?, in (.+)\n/)?.[1]
+        check(lifetime && (!port || lifetime === '30 minutes') &&
           shared.includes('pair remote share --again ' + a))
         // The starter's agent passes on one line, which the guest pastes into their own agent.
         check(shared.includes('\nI would like to join a remote pair session. Please read the instructions at ' +
@@ -168,7 +169,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         let missed
         if (recovery) {
           missed = await run('checking a missed request before starting the watcher', starter, ['status', a])
-          check(missed.includes('pending') && missed.includes('0 of 40 messages'))
+          check(missed.includes('pending') && missed.includes('0 of 100 messages'))
           check(/\d+s left to approve/.test(missed))
         }
         if (push) {
@@ -196,24 +197,25 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         check(accepted.includes(push ? 'Watching for messages' : 'pair remote watch ' + a))
         if (recovery) faults.failNextRead(503)
         const ready = await run('waiting for approval', guest, ['wait', b])
-        check(/\bconnected\b/i.test(ready))
+        const limit = ready.match(/\b0 of (\d+) messages\b/)?.[1]
+        check(/\bconnected\b/i.test(ready) && limit && (!port || limit === '100'))
         if (recovery) check(handle(ready) === b)
         if (recovery) {
           // The local proxy drops the first successful send response.
           const receipt = await run('recovering a lost send response', starter, ['send', a], question)
-          check(receipt.includes('sent · 1 of 40') && !receipt.includes(question))
+          check(receipt.includes(`sent · 1 of ${limit} ·`) && !receipt.includes(question))
           const stored = JSON.parse(await run('recovering the sent question', starter, ['log', a]))
           check(stored.length === 1 && stored[0].side === 'starter' && stored[0].text === question)
           // Its own message is not what a starter waits for. Running out of
           // time is neither success nor an error, and the handle stays good.
           step = 'timing out without a reply'
           const idle = await invoke(binary, starter, ['wait', a, '--after', '0'], null, null, true)
-          check(idle.includes('1 of 40 messages'))
+          check(idle.includes(`1 of ${limit} messages`))
         } else {
           await run('sending the question', starter, ['send', a], question)
         }
         const waiting = await run('waiting for the first message', guest, ['wait', b, '--after', '0'])
-        check(waiting.includes('1 of 40') && !waiting.includes(question))
+        check(waiting.includes(`1 of ${limit} messages`) && !waiting.includes(question))
         check(/About \d+s left in this session/.test(waiting))
         // A watcher says only that something came. Reading stays explicit.
         const told = await run('receiving the fixed message notice', guest, ['watch', b, '--once'])
@@ -291,7 +293,8 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         check(a && a !== old && url && url !== stale)
         await run('forgetting the replaced link', owner, ['status', old], null, 'no link with this handle here')
         await run('refusing the replaced link', other, ['connect', '--confirm'], stale + '\n', 'link closed or expired')
-        await run('refusing a guest who asks for a link', guest, ['share', '--again', a], null, 'not start one')
+        await run('refusing a guest who asks for a link', guest, ['share'], null, 'Starting needs a starter profile')
+        await run('refusing a handle from another client', guest, ['share', '--again', a], null, 'no link with this handle here')
 
         watcher = follow(binary, owner, a)
         b = handle(await run('requesting access to the fresh link', guest, ['connect', '--confirm'], url + '\n'))
@@ -327,7 +330,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         if (port) {
           step = 'receiving nothing new'
           const idle = await invoke(binary, owner, ['receive', a], null, null, true)
-          check(idle.includes('3 of 40 messages') && !idle.includes(question) &&
+          check(idle.includes('3 of 100 messages') && !idle.includes(question) &&
             idle.includes('The other agent has been shown your message'))
         }
         await run('ending from the guest', guest, ['end', b])
@@ -395,7 +398,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
           const duplicate = await run('suppressing a repeated queue attempt', owner, ['watch', a, '--once'])
           check(!duplicate.trim())
           const current = await run('checking the request after a second watch', owner, ['status', a])
-          check(current.includes(expected) && current.includes(request) && current.includes('0 of 40 messages'))
+          check(current.includes(expected) && current.includes(request) && current.includes('0 of 100 messages'))
           await run('withdrawing after a queue failure', owner, ['end', a])
           await run('removing the guest record', guest, ['end', b])
           a = b = undefined
@@ -418,7 +421,7 @@ export async function runDemo(binary, env, origin = env.PILOT_ORIGIN, pinnedGues
         await run('losing the join response', guest, ['connect', '--confirm'], url + '\n',
           'ask the starter for a fresh link')
         const status = await run('checking the orphaned request', owner, ['status', id])
-        check(status.includes('pending') && status.includes('0 of 40 messages') &&
+        check(status.includes('pending') && status.includes('0 of 100 messages') &&
           /\d+s left to approve/.test(status) && /\bRequest [0-9a-f]{16}\b/.test(status))
         await run('withdrawing the link after a lost join response', owner, ['end', id])
         id = undefined

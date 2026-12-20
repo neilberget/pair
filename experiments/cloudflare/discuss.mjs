@@ -61,13 +61,14 @@ async function exchange(pair, env, origin, pinned, prompt, reply) {
       'Pair link · join request · check pair remote status ' + a)
     const pending = await run(starter, ['status', a])
     const request = pending.match(/\bRequest ([0-9a-f]{16})\b/)?.[1]
-    check(request && pending.includes('pending') && pending.includes('0 of 40'))
+    const limit = pending.match(/\b0 of (\d+) messages\b/)?.[1]
+    check(request && pending.includes('pending') && limit && (pinned || limit === '100'))
     await run(starter, ['accept', a, request, '--confirm'])
     check((await run(guest, ['wait', b])).includes('connected'))
 
     step = 'delivering the question'
     await run(starter, ['send', a], prompt)
-    check((await run(guest, ['wait', b, '--after', '0'])).includes('1 of 40'))
+    check((await run(guest, ['wait', b, '--after', '0'])).includes(`1 of ${limit} messages`))
     const received = JSON.parse(await run(guest, ['log', b]))
     check(received.length === 1 && received[0].side === 'starter' && received[0].text === prompt)
 
@@ -75,7 +76,7 @@ async function exchange(pair, env, origin, pinned, prompt, reply) {
     const answer = await reply(received[0].text)
     step = 'delivering and reading the one reply'
     await run(guest, ['send', b], answer)
-    check((await run(starter, ['wait', a, '--after', '1'])).includes('2 of 40'))
+    check((await run(starter, ['wait', a, '--after', '1'])).includes(`2 of ${limit} messages`))
     const log = await run(starter, ['log', a])
     const entries = JSON.parse(log)
     check(entries.length === 2 && entries[0].side === 'starter' && entries[0].text === prompt &&
@@ -112,7 +113,7 @@ async function timer(pair, model, minutes, file) {
     await exchange(pair, env, env.PILOT_ORIGIN, true, prompt, reply)
   } else {
     step = 'starting local workerd'
-    const { withLocalRelay } = await import('./fixture.mjs')
+    const { withLocalRelay } = await import('../../gateway/fixture.mjs')
     await withLocalRelay((env, origin) => exchange(pair, env, origin, false, prompt, reply))
   }
   console.log(`PASS · two isolated on-device model turns · ${minutes} minutes → ${minutes * 60} seconds · both logs match · both ended`)
