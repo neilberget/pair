@@ -26,6 +26,23 @@ pub(super) fn reply(
     status: u16,
     body: Value,
 ) -> Value {
+    let retry = if status == 429 {
+        "Retry-After: 37\r\n"
+    } else {
+        ""
+    };
+    reply_headers(listener, path, bearer, identity, status, retry, body)
+}
+
+pub(super) fn reply_headers(
+    listener: &TcpListener,
+    path: &str,
+    bearer: Option<&str>,
+    identity: Option<&str>,
+    status: u16,
+    extra: &str,
+    body: Value,
+) -> Value {
     let Request {
         mut stream,
         target,
@@ -34,12 +51,7 @@ pub(super) fn reply(
     } = request(listener, path, bearer, identity);
     assert_eq!(target, path);
     let text = body.to_string();
-    let retry = if status == 429 {
-        "Retry-After: 37\r\n"
-    } else {
-        ""
-    };
-    write!(stream, "HTTP/1.1 {status} Test\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+    write!(stream, "HTTP/1.1 {status} Test\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
     if bytes.is_empty() {
         Value::Null
     } else {
@@ -87,12 +99,14 @@ pub(super) fn request(
     let mut length = None;
     let mut auth = None;
     let mut account = None;
+    let mut version = None;
     for line in lines.take_while(|s| !s.is_empty()) {
         let (header, value) = line.split_once(':').unwrap();
         let value = value.trim();
         match header.to_ascii_lowercase().as_str() {
             "authorization" => assert!(auth.replace(value.to_owned()).is_none()),
             "pair-identity" => assert!(account.replace(value.to_owned()).is_none()),
+            "pair-version" => assert!(version.replace(value.to_owned()).is_none()),
             "origin" | "sec-fetch-site" => panic!("unexpected browser header {header}"),
             "content-type" => content_type = Some(value.to_owned()),
             "content-length" => length = Some(value.parse::<usize>().unwrap()),
@@ -101,6 +115,7 @@ pub(super) fn request(
     }
     assert_eq!(auth, bearer.map(|t| format!("Bearer {t}")));
     assert_eq!(account.as_deref(), identity);
+    assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     let mut bytes = vec![0; length.unwrap_or_default()];
     reader.read_exact(&mut bytes).unwrap();
     Request {
@@ -497,4 +512,120 @@ fn open_handles_keep_their_own_relay_and_credentials_after_switching_accounts() 
         assert!(output(end).contains("local keys removed"));
         assert!(!w.state().join("links").join(format!("{h}.json")).exists());
     }
+}
+
+#[test]
+fn relay_upgrade_required_stops_cleanly_without_echoing_untrusted_text() {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", relay.local_addr().unwrap());
+    let current = env!("CARGO_PKG_VERSION");
+    let starter = World::new();
+    let guest = World::new();
+    let key = format!("CQ{}", "A".repeat(41));
+    let expires = now_ms() + 600_000;
+    let grant = format!("{expires}.{key}");
+    let creator = format!("test.{grant}");
+    save(
+        &starter,
+        "links",
+        json!({"origin":origin,"creator":creator}),
+    );
+    save(&guest, "links", json!({"origin":origin}));
+
+    // 426 on POST /v2/invite with valid Pair-Min-Version header.
+    let share = agent(&starter, &["share"], "");
+    reply_headers(
+        &relay,
+        "POST /v2/invite",
+        Some(&creator),
+        None,
+        426,
+        "Pair-Min-Version: 0.9.0\r\n",
+        json!({"error":"Upgrade required","minVersion":"0.9.0"}),
+    );
+    let failure = share.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    let err = String::from_utf8(failure.stderr).unwrap();
+    assert!(
+        err.contains(&format!(
+            "this relay requires pair 0.9.0 or later (you have {current}). Update Pair before trying again"
+        )),
+        "{err}"
+    );
+    assert_eq!(fs::read_dir(starter.state().join("links")).unwrap().count(), 0);
+
+    // 426 on POST /v2/invite with missing or malformed Pair-Min-Version falls back safely.
+    let fallback = format!(
+        "this relay requires a newer version of pair (you have {current}). Update Pair before trying again"
+    );
+    for extra in ["", "Pair-Min-Version: v0.9.0; evil\r\n"] {
+        let share = agent(&starter, &["share"], "");
+        reply_headers(
+            &relay,
+            "POST /v2/invite",
+            Some(&creator),
+            None,
+            426,
+            extra,
+            json!({"error":"untrusted-body-text"}),
+        );
+        let failure = share.wait_with_output().unwrap();
+        assert!(!failure.status.success());
+        let err = String::from_utf8(failure.stderr).unwrap();
+        assert!(err.contains(&fallback), "{err}");
+        assert!(!err.contains("untrusted-body-text") && !err.contains("evil"), "{err}");
+    }
+
+    // 426 on POST /v2/:id/join stops cleanly without claiming the join was unconfirmed.
+    let url = format!("{origin}/join/{key}#{grant}");
+    let connect = agent(&guest, &["connect", "--confirm"], &url);
+    reply_headers(
+        &relay,
+        &format!("POST /v2/{key}/join"),
+        Some(&grant),
+        None,
+        426,
+        "Pair-Min-Version: 0.9.0-pilot.1\r\n",
+        json!({"error":"Upgrade required","minVersion":"0.9.0-pilot.1"}),
+    );
+    let failure = connect.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    let err = String::from_utf8(failure.stderr).unwrap();
+    assert!(
+        err.contains(&format!(
+            "this relay requires pair 0.9.0-pilot.1 or later (you have {current}). Update Pair before trying again"
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("join unconfirmed"), "{err}");
+    assert_eq!(fs::read_dir(guest.state().join("links")).unwrap().count(), 0);
+
+    // 426 on POST /oauth/device stops login cleanly.
+    let (_master, slave) = terminal();
+    let login = starter
+        .command(PLAIN, &["remote", "login", &origin])
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reply_headers(
+        &relay,
+        "POST /oauth/device",
+        None,
+        None,
+        426,
+        "Pair-Min-Version: 0.9.0\r\n",
+        json!({"error":"Upgrade required","minVersion":"0.9.0"}),
+    );
+    let failure = login.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    let err = String::from_utf8(failure.stderr).unwrap();
+    assert!(
+        err.contains(&format!(
+            "this relay requires pair 0.9.0 or later (you have {current}). Update Pair before trying again"
+        )),
+        "{err}"
+    );
 }

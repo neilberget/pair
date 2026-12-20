@@ -37,6 +37,7 @@ Use an account you control. The Worker needs two secrets:
 | --- | --- |
 | `PILOT_ORIGIN` | The exact HTTPS origin clients will use, with no trailing slash |
 | `STARTER_CREDENTIAL` | 32 random bytes as unpadded base64url. It signs every grant and token |
+| `MIN_PAIR_VERSION` | Optional SemVer (for example `0.8.0`). Refuses older clients on new invites and joins |
 
 ```sh
 cd gateway
@@ -181,6 +182,28 @@ in all, counted by plaintext size, and whatever a room's other limits.
   rows of 512 KiB. When the room ends, is closed or runs out of time, every
   row of it is deleted in the same step. The relay sees only each file's
   ID, size and timing.
+
+### Minimum client version
+
+Set `MIN_PAIR_VERSION` in the environment, or pass `minVersion` in the hooks
+given to `relay()`, to require a minimum Pair version (SemVer, for example
+`0.8.0`) on new room entrypoints (`POST /v2/invite` and `POST /v2/:id/join`).
+`hooks.minVersion` takes precedence over `env.MIN_PAIR_VERSION` when given.
+
+- **When unset or empty**, older clients that send no `Pair-Version` header
+  keep working unchanged.
+- **When active**, a request to `POST /v2/invite` or `POST /v2/:id/join`
+  whose `Pair-Version` header is missing, malformed or older than the minimum
+  is refused before touching storage or consuming the room's join slot, with
+  HTTP `426`, a `Pair-Min-Version` header and `{ error: 'Upgrade required', minVersion }`.
+- **In-flight rooms keep running.** Status, accept, send, read, end and file
+  requests are not blocked, so already-open sessions finish cleanly if the
+  minimum is raised mid-session.
+- **Malformed config fails closed.** A non-empty `minVersion` that is not a
+  valid SemVer string answers `503` on new invites and joins.
+- **Host routes.** `pair-gateway/version` exports `parseVersion`,
+  `compareVersions`, `meetsVersion` and `requireVersion` so a host Worker can
+  apply the same check to its own endpoints (such as `/codes/*`).
 
 ### Signing users in
 

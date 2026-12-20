@@ -1,7 +1,7 @@
 //! Exercise both code roles against a scripted loopback relay. Unexpected
 //! POSTs (including a second join or an early invite) fail the next step.
 use super::{
-    login::{agent, now_ms, output, reply, save},
+    login::{agent, now_ms, output, reply, reply_headers, save},
     *,
 };
 use serde_json::{Value, json};
@@ -475,4 +475,72 @@ fn a_code_join_rejects_an_unexpected_starter_and_withdraws_the_request() {
     relay.end(&id, 200);
     failed(connect, "invalid or changed");
     assert_eq!(fs::read_dir(w.state().join("links")).unwrap().count(), 0);
+}
+
+#[test]
+fn code_lookup_and_attach_handle_upgrade_required_cleanly() {
+    let relay = Relay::new();
+    let w = relay.signed_in("ana");
+    let current = env!("CARGO_PKG_VERSION");
+
+    // 426 on GET /codes/:code with valid Pair-Min-Version header.
+    let get = agent(&w, JOIN, "");
+    reply_headers(
+        &relay.listener,
+        "GET /codes/BCDFGHJK",
+        Some(LOGIN),
+        None,
+        426,
+        "Pair-Min-Version: 0.9.0\r\n",
+        json!({"error":"Upgrade required","minVersion":"0.9.0","description":"raw-error"}),
+    );
+    failed(
+        get,
+        &format!(
+            "this relay requires pair 0.9.0 or later (you have {current}). Update Pair before trying again"
+        ),
+    );
+    relay.quiet();
+
+    // 426 on GET /codes/:code with malformed Pair-Min-Version falls back without echoing untrusted text.
+    let get = agent(&w, JOIN, "");
+    reply_headers(
+        &relay.listener,
+        "GET /codes/BCDFGHJK",
+        Some(LOGIN),
+        None,
+        426,
+        "Pair-Min-Version: v0.9.0\r\n",
+        json!({"error":"raw-error"}),
+    );
+    failed(
+        get,
+        &format!(
+            "this relay requires a newer version of pair (you have {current}). Update Pair before trying again"
+        ),
+    );
+    relay.quiet();
+
+    // 426 on POST /codes/:code closes the newly opened room and leaves no local state.
+    let attach = agent(&w, JOIN, "");
+    relay.lookup(200, relay.offer());
+    let id = relay.invite("ana");
+    reply_headers(
+        &relay.listener,
+        "POST /codes/BCDFGHJK",
+        Some(LOGIN),
+        None,
+        426,
+        "Pair-Min-Version: 0.9.0\r\n",
+        json!({"error":"raw-error"}),
+    );
+    relay.end(&id, 200);
+    failed(
+        attach,
+        &format!(
+            "this relay requires pair 0.9.0 or later (you have {current}). Update Pair before trying again"
+        ),
+    );
+    assert_eq!(fs::read_dir(w.state().join("links")).unwrap().count(), 0);
+    relay.quiet();
 }

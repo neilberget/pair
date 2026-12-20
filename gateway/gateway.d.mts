@@ -9,6 +9,8 @@ export interface GatewayEnv {
   PILOT_ORIGIN: string
   /** 32 random bytes as unpadded base64url. Signs every grant and token. */
   STARTER_CREDENTIAL: string
+  /** Optional minimum client version (SemVer, e.g. "0.8.0") required on new invites and joins. */
+  MIN_PAIR_VERSION?: string
 }
 
 export type Phase = 'open' | 'pending' | 'connected' | 'ended'
@@ -59,6 +61,13 @@ export interface RelayHooks {
    */
   limits?(starter: { user: string | null, subject: string }):
     Partial<RoomLimits> | null | undefined | Promise<Partial<RoomLimits> | null | undefined>
+  /**
+   * Optional minimum client version (SemVer, e.g. "0.8.0") required on new
+   * invites and joins (`POST /v2/invite` and `POST /v2/:id/join`). Takes
+   * precedence over `env.MIN_PAIR_VERSION` when provided. Leave unset or empty
+   * to allow any client. A non-empty malformed value fails closed with 503.
+   */
+  minVersion?: string | null
 }
 
 /**

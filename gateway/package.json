@@ -5,7 +5,8 @@
   "engines": { "node": ">=22.19.0" },
   "exports": {
     ".": { "types": "./gateway.d.mts", "default": "./gateway.mjs" },
-    "./grants": { "types": "./grants.d.mts", "default": "./grants.mjs" }
+    "./grants": { "types": "./grants.d.mts", "default": "./grants.mjs" },
+    "./version": { "types": "./version.d.mts", "default": "./version.mjs" }
   },
   "scripts": {
     "test": "node --test *.test.mjs",

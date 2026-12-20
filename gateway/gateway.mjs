@@ -9,6 +9,7 @@ import { common, here, readBody, readBytes, refuse } from './http.mjs'
 import { preview } from './landing.mjs'
 import { createRegistry, FILE_HEADER, key, MAX_FILE_BYTES, most } from './registry.mjs'
 import { mintJoin, unwrapToken, verifyCreator, verifyJoin, wrapToken } from './grants.mjs'
+import { requireVersion } from './version.mjs'
 
 const first = links => links.entries().next().value ?? []
 // The prefix keeps these rooms apart from any a wrapper derives another way.
@@ -168,6 +169,11 @@ async function v2(request, env, url, hooks) {
   if (!route || (!route[1] && !key(route[2]))) return refuse(404)
   let id = route[2]
   const action = route[1] ?? route[3] ?? 'status'
+  if ((action === 'invite' || action === 'join') && request.method === 'POST') {
+    const min = hooks.minVersion !== undefined ? hooks.minVersion : env.MIN_PAIR_VERSION
+    const upgrade = requireVersion(request, min)
+    if (upgrade) return upgrade
+  }
   const offered = /^Bearer ([A-Za-z0-9._-]{1,128})$/.exec(request.headers.get('authorization') ?? '')?.[1]
   // What the registry is shown: the starter credential to create a room,
   // nothing for a join, and otherwise the participant token it issued.
@@ -246,8 +252,9 @@ async function filed(request, env, id, fileId) {
 // The answer to a request under /v2/ or /join/, or null for any other
 // path, which is the host's to answer. `hooks.authenticate`, if the host
 // gives one, turns a sign-in token into { user } or null. `hooks.limits`
-// says what a new room is allowed, for an invite alone. What either throws
-// is a 503.
+// says what a new room is allowed, for an invite alone. `hooks.minVersion`,
+// or `env.MIN_PAIR_VERSION`, refuses older clients on new invites and joins.
+// What a hook throws is a 503.
 export async function relay(request, env, hooks = {}) {
   const url = new URL(request.url)
   const page = url.pathname.startsWith('/join/')

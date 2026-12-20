@@ -16,6 +16,7 @@ use ureq::{Agent, Body, http::Response, tls::TlsConfig};
 const DEFAULT_ORIGIN: Option<&str> = option_env!("PAIR_LINK_ORIGIN");
 const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const BINARY: &str = "application/octet-stream";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(super) const CLOSED: &str = "link closed or expired. Use remote end to remove its local keys";
 
@@ -27,23 +28,80 @@ pub(super) enum RelayError {
     Refused,
     SignIn,
     Conflict,
+    UpgradeRequired(Option<String>),
 }
 
 impl From<RelayError> for String {
     fn from(error: RelayError) -> String {
         match error {
-            RelayError::Unavailable => "relay unavailable. Check the connection",
-            RelayError::Busy => "relay is busy. Try again later",
-            RelayError::Invalid => "invalid response from the Pair relay",
-            RelayError::Closed => CLOSED,
-            RelayError::Refused => "access refused. Check the link or pilot credentials",
-            RelayError::SignIn => "sign-in required",
+            RelayError::Unavailable => "relay unavailable. Check the connection".into(),
+            RelayError::Busy => "relay is busy. Try again later".into(),
+            RelayError::Invalid => "invalid response from the Pair relay".into(),
+            RelayError::Closed => CLOSED.into(),
+            RelayError::Refused => "access refused. Check the link or pilot credentials".into(),
+            RelayError::SignIn => "sign-in required".into(),
             RelayError::Conflict => {
-                "link already claimed or session changed. Check status before retrying"
+                "link already claimed or session changed. Check status before retrying".into()
             }
+            RelayError::UpgradeRequired(Some(min)) => format!(
+                "this relay requires pair {min} or later (you have {VERSION}). Update Pair before trying again"
+            ),
+            RelayError::UpgradeRequired(None) => format!(
+                "this relay requires a newer version of pair (you have {VERSION}). Update Pair before trying again"
+            ),
         }
-        .into()
     }
+}
+
+fn numeric_ok(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|c| c.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
+        && part.parse::<u64>().is_ok()
+}
+
+fn version_ok(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 {
+        return false;
+    }
+    let (core, pre) = match value.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (value, None),
+    };
+    let mut parts = core.split('.');
+    if !(parts.next().is_some_and(numeric_ok)
+        && parts.next().is_some_and(numeric_ok)
+        && parts.next().is_some_and(numeric_ok)
+        && parts.next().is_none())
+    {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(pre) => {
+            !pre.is_empty()
+                && pre.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        && (!part.bytes().all(|c| c.is_ascii_digit()) || numeric_ok(part))
+                })
+        }
+    }
+}
+
+fn upgrade_required(response: &Response<Body>) -> RelayError {
+    let mut values = response.headers().get_all("pair-min-version").iter();
+    let min = match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .filter(|v| version_ok(v))
+            .map(str::to_owned),
+        _ => None,
+    };
+    RelayError::UpgradeRequired(min)
 }
 
 fn origin_ok(origin: &str) -> bool {
@@ -194,11 +252,17 @@ impl Api {
     }
 
     pub fn oauth(&self, path: &str, body: Value) -> Result<Response<Body>> {
-        self.agent
+        let response = self
+            .agent
             .post(format!("{}/oauth/{path}", self.origin))
             .header("Content-Type", "application/json")
+            .header("Pair-Version", VERSION)
             .send(body.to_string().as_bytes())
-            .map_err(|_| RelayError::Unavailable.into())
+            .map_err(|_| RelayError::Unavailable)?;
+        if response.status().as_u16() == 426 {
+            return Err(upgrade_required(&response).into());
+        }
+        Ok(response)
     }
 
     pub fn upload(&self, id: &str, token: &str, meta: &Meta, bytes: &[u8]) -> Result {
@@ -210,6 +274,7 @@ impl Api {
             .build()
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", BINARY)
+            .header("Pair-Version", VERSION)
             .send(bytes)
             .map_err(|_| "file upload unconfirmed. No file message sent")?;
         match response.status().as_u16() {
@@ -221,7 +286,7 @@ impl Api {
                 Ok(())
             }
             409 | 413 => Err("file refused. Check the room's file limits".into()),
-            code => Err(file_error(code)),
+            _ => Err(file_error(&response)),
         }
     }
 
@@ -233,10 +298,11 @@ impl Api {
             .timeout_global(Some(FILE_TIMEOUT))
             .build()
             .header("Authorization", format!("Bearer {token}"))
+            .header("Pair-Version", VERSION)
             .call()
             .map_err(|_| RelayError::Unavailable)?;
         if response.status() != 200 {
-            return Err(file_error(response.status().as_u16()));
+            return Err(file_error(&response));
         }
         if response
             .headers()
@@ -266,7 +332,11 @@ impl Api {
     // Session codes live outside /v2. Only a room join can carry a second
     // credential, and it must belong to this exact relay.
     pub fn code(&self, code: &str, token: &str, body: Option<Value>) -> Result<Response<Body>> {
-        Ok(self.send(&format!("codes/{code}"), token, body, None)?)
+        let response = self.send(&format!("codes/{code}"), token, body, None)?;
+        if response.status().as_u16() == 426 {
+            return Err(upgrade_required(&response).into());
+        }
+        Ok(response)
     }
 
     fn send(
@@ -283,7 +353,8 @@ impl Api {
                 .agent
                 .post(uri)
                 .header("Authorization", auth)
-                .header("Content-Type", "application/json");
+                .header("Content-Type", "application/json")
+                .header("Pair-Version", VERSION);
             if path.ends_with("/join")
                 && let Some(login) = login
             {
@@ -294,7 +365,11 @@ impl Api {
             }
             post.send(data.to_string().as_bytes())
         } else {
-            self.agent.get(uri).header("Authorization", auth).call()
+            self.agent
+                .get(uri)
+                .header("Authorization", auth)
+                .header("Pair-Version", VERSION)
+                .call()
         }
         .map_err(|_| RelayError::Unavailable)
     }
@@ -316,6 +391,7 @@ impl Api {
             403 if path.ends_with("/join") => return Err(RelayError::SignIn),
             401 | 403 => return Err(RelayError::Refused),
             409 => return Err(RelayError::Conflict),
+            426 => return Err(upgrade_required(&response)),
             429 => return Err(RelayError::Busy),
             500..=599 => return Err(RelayError::Unavailable),
             _ => return Err(RelayError::Invalid),
@@ -330,11 +406,12 @@ impl Api {
     }
 }
 
-fn file_error(code: u16) -> String {
-    match code {
+fn file_error(response: &Response<Body>) -> String {
+    match response.status().as_u16() {
         401 | 403 => RelayError::Refused.into(),
         404 => "file or room unavailable on this relay".into(),
         410 => RelayError::Closed.into(),
+        426 => upgrade_required(response).into(),
         429 => RelayError::Busy.into(),
         500..=599 => RelayError::Unavailable.into(),
         _ => RelayError::Invalid.into(),
@@ -387,5 +464,88 @@ mod tests {
             origin_ok("http://127.0.0.1:5000"),
             cfg!(all(debug_assertions, feature = "link-local-tests"))
         );
+    }
+
+    #[test]
+    fn strict_semver_validation_accepts_versions_and_rejects_untrusted_text() {
+        assert!(version_ok(VERSION));
+        for ok in [
+            "0.0.0",
+            "0.8.0",
+            "10.20.30",
+            "0.6.0-pilot.5",
+            "0.6.0-0",
+            "1.0.0-0a.rc-1",
+        ] {
+            assert!(version_ok(ok), "{ok}");
+        }
+        let long = format!("0.8.0-{}", "a".repeat(60));
+        for bad in [
+            "",
+            "v0.8.0",
+            "0.8",
+            "0.8.0.0",
+            "01.0.0",
+            "0.01.0",
+            "0.0.01",
+            "0.8.0-",
+            "0.8.0-.",
+            "0.8.0-a..b",
+            "0.8.0-a.",
+            "0.8.0-.a",
+            "0.8.0-01",
+            "0.8.0-pilot.01",
+            "0.8.0+build.1",
+            " 0.8.0",
+            "0.8.0 ",
+            "0.8.0\n",
+            "0.8.0\x1b[2J",
+            "0.8.0-a_b",
+            "0.8.0-é",
+            "999999999999999999999.0.0",
+            &long,
+        ] {
+            assert!(!version_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn upgrade_required_uses_only_validated_header_and_never_body() {
+        let with_header = |headers: &[&str]| {
+            let mut builder = Response::builder().status(426);
+            for value in headers {
+                builder = builder.header("Pair-Min-Version", *value);
+            }
+            builder
+                .body(Body::builder().data(r#"{"error":"raw-untrusted-body"}"#))
+                .unwrap()
+        };
+
+        let valid = with_header(&["0.9.0-pilot.2"]);
+        let message: String = upgrade_required(&valid).into();
+        assert_eq!(
+            message,
+            format!(
+                "this relay requires pair 0.9.0-pilot.2 or later (you have {VERSION}). Update Pair before trying again"
+            )
+        );
+        assert_eq!(file_error(&valid), message);
+
+        let fallback = format!(
+            "this relay requires a newer version of pair (you have {VERSION}). Update Pair before trying again"
+        );
+        for headers in [
+            &[][..],
+            &["v0.9.0"][..],
+            &["0.9.0; evil"][..],
+            &["0.9.0", "0.10.0"][..],
+        ] {
+            let response = with_header(headers);
+            let text: String = upgrade_required(&response).into();
+            assert_eq!(text, fallback);
+            assert!(!text.contains("raw-untrusted-body"));
+            assert!(!text.contains("evil"));
+            assert_eq!(file_error(&response), fallback);
+        }
     }
 }
