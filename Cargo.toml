@@ -3,7 +3,7 @@ name = "pair"
 version = "0.9.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Let two coding agents on one computer message each other"
+description = "Let two coding agents message each other, locally or remotely"
 license = "MIT"
 publish = false
 

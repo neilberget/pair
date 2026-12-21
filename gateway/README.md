@@ -31,13 +31,23 @@ The drivers that run the real `pair` program against this relay are
 
 ## Host it yourself
 
-Use an account you control. The Worker needs two secrets:
+Use a Cloudflare account you control. You can customize `"name"` in
+[wrangler.json](wrangler.json) (it defaults to `pair-gateway`). The Worker
+needs two secrets:
 
 | Name | Value |
 | --- | --- |
 | `PILOT_ORIGIN` | The exact HTTPS origin clients will use, with no trailing slash |
 | `STARTER_CREDENTIAL` | 32 random bytes as unpadded base64url. It signs every grant and token |
-| `MIN_PAIR_VERSION` | Optional SemVer (for example `0.8.0`). Refuses older clients on new invites and joins |
+| `MIN_PAIR_VERSION` | Optional SemVer (for example `0.9.0`). Refuses older clients on new invites and joins |
+
+Generate `STARTER_CREDENTIAL` locally and keep a backup outside any git checkout:
+
+```sh
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+```
+
+Set the secrets and deploy:
 
 ```sh
 cd gateway
@@ -57,8 +67,10 @@ checkout:
 node -e "import('./grants.mjs').then(g => console.log(g.mintCreator(process.env, 'sam-laptop', Date.now() + 7 * 86400000)))"
 ```
 
-Give the starter that line as the `creator` field of their profile, and
-your origin as `origin`. "Trusted builds and profiles" below has the rest.
+Save that line on the starter computer in `~/.config/pair/links.json` (mode `0600`)
+as `{"origin":"https://your-gateway.example","creator":"<grant>"}`. Guests
+connecting to your gateway only need `{"origin":"https://your-gateway.example"}`
+(mode `0600`), with no `creator`. "Trusted builds and profiles" below has the rest.
 Rotating `STARTER_CREDENTIAL` ends every grant and every open room's tokens.
 
 ## Mount it in your own Worker

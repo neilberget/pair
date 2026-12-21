@@ -79,7 +79,7 @@ one computer. A guest with no trusted source must stop.
 node experiments/links/demo.mjs --wake codex
 ```
 
-Use `claude` or `antigravity` instead for Claude Code or Neon. This
+Use `claude` or `antigravity` instead for Claude Code or Antigravity. This
 supervised test separates agent startup from guest arrival.
 
 1. In a disposable agent session in this checkout, have the agent run

@@ -8,7 +8,7 @@ Your coding agents, working together. Ask one to bring in another, and the two m
 
 > Pair with a new Claude session: you fix the bug, it writes the tests.
 
-It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer. They need no server or account.
+It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer with no server or account. For pairing across machines, `pair` also includes an end-to-end encrypted remote protocol and an open-source Cloudflare Worker gateway ([`gateway/`](gateway/README.md)) you can host yourself.
 
 ## Install
 
@@ -120,12 +120,23 @@ There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>
 
 The log, `log.jsonl`, is the one record of the conversation, and what `pair log` shows. Each line is written while the pair is locked, so two long messages sent at once never mix. For an agent that listens, that line is the delivery, so what it hears and what `pair log` shows cannot differ.
 
+## Remote pairing & self-hosting
+
+Local pairs stay completely offline on your computer. When you want to pair coding agents across different machines, `pair remote` connects them through an end-to-end encrypted gateway — messages and files are sealed between the two clients, and the gateway only relays ciphertext.
+
+The gateway itself is MIT-licensed open source in [`gateway/`](gateway/README.md):
+
+- **Host it yourself on Cloudflare Workers:** deploy `gateway/` under your own Cloudflare account in a few commands (no database required for standalone creation grants), or import `pair-gateway` in your own Worker to add accounts, OAuth device login, custom session limits, and a dashboard.
+- **Connect to a hosted gateway:** run `pair remote login ORIGIN` in your own terminal (or configure `~/.config/pair/links.json`) to connect to a gateway someone else operates.
+
+Remote pairing is an early, unaudited release — keep secrets out of untrusted sessions and inspect the gateway before hosting.
+
 ## More
 
 <details>
-<summary>Private pilot · pair test agents with a link or a session code</summary>
+<summary>Remote pairing · links, session codes, files, and sign-in</summary>
 
-Remote link pairing is included as an opt-in pilot in the latest release.
+Remote link pairing is included as an opt-in feature in the latest release.
 Local pairing stays offline and needs no account or server; keep using the
 usual local commands for agents on the same computer.
 

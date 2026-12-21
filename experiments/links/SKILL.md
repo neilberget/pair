@@ -32,7 +32,7 @@ Pair client. Leave all tool permission prompts to the tester.
 
    - Codex runs it once with `codex`. The launcher returns when ready.
    - Claude Code uses Monitor with `claude` and a ten-minute timeout.
-   - Neon uses run_command with IsDaemon true and `antigravity`.
+   - Antigravity uses run_command with IsDaemon true and `antigravity`.
    - For an unsupported agent or failed launch, tell the tester that a
      manual status check will be needed. Never change a permission rule.
 4. Print just the share URL on its own line. Say it expires in ten minutes
