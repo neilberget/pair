@@ -49,13 +49,13 @@ The preview labels planned writes `add` or `change`. When you run `pair setup`, 
 
 For each agent it finds on your computer:
 
-| Agent | Skill | Permission rules |
+| Agent | Skill / command | Permission rules |
 |---|---|---|
-| Claude Code | `~/.claude/skills/pair` | `permissions.allow` in `~/.claude/settings.json` |
-| Codex | `~/.agents/skills/pair` | its own file, `~/.codex/rules/pair.rules` |
-| Grok | `~/.agents/skills/pair` | `[permission]` in `~/.grok/config.toml` |
+| Claude Code | `~/.claude/skills/pair` (`/pair`) | `permissions.allow` in `~/.claude/settings.json` |
+| Codex | `~/.agents/skills/pair` (`$pair`) | its own file, `~/.codex/rules/pair.rules` |
+| Grok | `~/.agents/skills/pair` (`/pair`) | `[permission]` in `~/.grok/config.toml` |
 | Grok Bot | `~/agent-data/workflows/pair`, on its own computer | none: you choose what it may do without asking in its app |
-| Antigravity | `~/.agents/skills/pair` | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
+| Antigravity | `~/.agents/skills/pair` (`/pair`) | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
 
 The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote`, `pair setup` and `pair update`.
 
@@ -79,6 +79,14 @@ Just ask. These all work:
 - "Open Grok beside you and find out why the import is slow."
 - "Get Claude's view on this plan. I want it to argue against you."
 - "Pair with the other session." (The first agent gives you a line for the second.)
+
+Or invoke the skill command directly (`/pair` in Claude Code, Grok and Antigravity; `$pair` in Codex) to skip loading the skill first:
+
+- `/pair new` or `/pair new local` — open a local pair with the default partner (`codex`, or `claude` in Codex)
+- `/pair new codex [task]` (or `claude`, `grok`, `antigravity`) — open a local pair with that agent right away
+- `/pair new remote [--verified] [task]` — start a remote session and get a share link
+- `/pair join ID | CODE | URL` — join a local pair, remote session code, or share link
+- `/pair status`, `/pair end`, `/pair update`
 
 **In the Rex terminal** the other agent opens in a pane beside you by itself. **In any other terminal** your agent gives you one command to run in a second window.
 

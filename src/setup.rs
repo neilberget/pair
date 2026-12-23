@@ -249,8 +249,9 @@ fn add(dry: bool, only: &[String]) -> Result {
             let opens: Vec<_> = chosen.iter().filter(|a| a.open("").is_some()).collect();
             match opens.iter().find(|a| a.id == "codex").or(opens.first()) {
                 Some(other) => out!(
-                    "\nTo try it, say this to an agent in a new session:\n  Pair with {} and have it review my last commit.",
-                    other.name
+                    "\nTo try it, say this to an agent in a new session:\n  Pair with {} and have it review my last commit.\nOr use the shortcut `/pair new {}` (in Codex, `$pair new`).",
+                    other.name,
+                    other.id,
                 ),
                 None => out!(
                     "\nTo try it, start a pair in another session and give {} the line it prints for its partner.",

@@ -875,6 +875,13 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
         assert!(skill.contains("trusts the relay to introduce the two keys"));
         assert!(skill.contains("16 hex digits after `Request`"));
         assert!(skill.contains("even from the same account"));
+        assert!(skill.contains("argument-hint: \"[new [local|remote|AGENT] [TASK] | join ID|CODE|URL | status | end | update]\""));
+        assert!(skill.contains("## Shortcuts (`/pair ...` or `$pair ...`)"));
+        assert!(skill.contains("new AGENT [TASK]"));
+        assert!(skill.contains("new remote [--verified] [TASK]"));
+        let (_, share_section) = skill.split_once("**Start a remote session, or give me a link.**").unwrap();
+        let (share_section, _) = share_section.split_once("**Change an existing link.**").unwrap();
+        assert!(!share_section.contains("pair remote --help"));
         let (_, guest) = skill.split_once("**I got a link.**").unwrap();
         let (guest, _) = guest.split_once("**A request arrives.**").unwrap();
         assert!(!guest.contains("pair remote --help"));
@@ -933,6 +940,7 @@ fn setup_shows_then_adds_then_takes_back() {
     assert!(done.out.contains("rules: ~/.codex/rules/pair.rules\n    added\n"));
     assert!(done.out.contains("settings.json, in permissions.allow\n    changed\n"));
     assert!(done.out.contains("need a restart") && done.out.contains("Pair with Codex and have it review"));
+    assert!(done.out.contains("`/pair new codex` (in Codex, `$pair new`)"));
     let new = w.read(CLAUDE_SETTINGS);
     assert!(new.contains("            \"Bash(ls *)\",\n            \"Bash(pair start *)\",\n"), "{new}");
     assert!(new.contains("\"a\": 1.50") && new.find("\"model\"") < new.find("\"permissions\"") && new.ends_with('}'));
