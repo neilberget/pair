@@ -7,7 +7,7 @@ import { BOUNDS } from './registry.mjs'
 const hours = name => BOUNDS[name][1] / 3600000
 
 // The release a first-time guest installs. Raise it with `version` in Cargo.toml.
-export const release = 'v0.10.0'
+export const release = 'v0.10.1'
 const installer = 'https://github.com/neilberget/pair/releases/download/' + release + '/install.sh'
 
 const styles = `
