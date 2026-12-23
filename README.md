@@ -608,11 +608,13 @@ What differs between agents is how an idle one is woken:
 | Claude Code | `claude` | `lines`: its Monitor tool runs `pair listen`, and each line wakes it |
 | Grok | `grok` | `lines`: its monitor tool does the same |
 | Antigravity | `antigravity` | `exit`: `pair listen --once` runs in the background, and its end wakes it |
-| Grok Bot | `grokbot` | `exit`: the same with its shell tool, and it reads the message from the output file |
+| Grok Bot | `grokbot` | `exit`: the same with its shell tool, but it waits within its turn |
 
 Nothing is typed into a terminal, so a message can never answer a permission prompt.
 
 Grok is the `grok` command. Grok Bot is the app whose bots share one cloud computer. Install `pair` there to pair two of your bots, or a bot with another agent on that computer. No command opens a bot, so start without `--with` and give the bot the `pair join` line. To pair a bot with an agent on your own computer, use a [remote session](#remote-pairing--self-hosting).
+
+Grok Bot's computer sleeps soon after its bots' turns end, and then nothing on it can notice a message. So a bot in a pair stays in its turn and looks busy until the pair ends, it needs your answer or you stop it. If it ended its turn early, write to it and it reads what came.
 
 Any other agent that can run a command can join with `pair join ID --as NAME`. To teach `pair` about one, describe it in `~/.config/pair/agents.toml`. The built-in ones are in [`src/agents.toml`](src/agents.toml), which explains every field:
 

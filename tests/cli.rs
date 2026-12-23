@@ -860,7 +860,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
-        for snippet in ["If it says this computer is not signed in", "Never offer the website as a way around signing in", "open your computer view for them to take control", "Do not type in that terminal", "pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
+        for snippet in ["If it says this computer is not signed in", "Never offer the website as a way around signing in", "open your computer view for them to take control", "Only if you are Grok Bot: wait within your turn", "Do not type in that terminal", "pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "pair update --check", "pair update", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
@@ -1010,7 +1010,12 @@ fn bots_on_one_computer_are_told_apart() {
     let id = w.pair(BOT, BOT_2);
     let out = w.ok(BOT_2, &["join", &id]);
     assert!(out.starts_with(&format!("Start `pair listen --once --pair {id}` in the background with your shell tool")), "{out}");
-    assert!(out.contains("Read that file for the message") && !out.contains("--as"), "{out}");
+    assert!(out.contains("Stay in this turn") && out.contains("read its output file") && !out.contains("--as"), "{out}");
+    assert!(!out.contains("end your turn"), "{out}");
+    // Without a task it is told how to wait for one, as others are.
+    let empty = started(&w.ok(BOT, &["start"]));
+    assert!(w.ok(BOT_2, &["join", &empty]).ends_with("Once you are set up, wait for it in this turn.\n"));
+    w.ok(BOT, &["end", "--pair", &empty]);
     w.ok(BOT_2, &["say", "hi"]);
     let heard = w.ok(BOT, &["listen", "--once"]);
     assert!(heard.contains(&format!("[pair {id}: from Grok Bot 2, message 1]\nhi\n")), "{heard}");

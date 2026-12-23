@@ -427,7 +427,8 @@ fn join(args: Args) -> Result {
     }
     out!("{}", briefing(&me, &m, 2, &starter.name));
     if m.task.is_empty() {
-        out!("\nNo task yet: {} will send it. Once you are set up, end your turn.", starter.name);
+        let then = if me.agent.sleeps { "wait for it in this turn" } else { "end your turn" };
+        out!("\nNo task yet: {} will send it. Once you are set up, {then}.", starter.name);
     } else {
         out!("\nThe task, as {} gave it:\n{}", starter.name, m.task);
     }

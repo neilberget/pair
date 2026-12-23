@@ -19,6 +19,8 @@
 #              {command}, {partner}, {session} (shell quoted)
 #
 # shared_shell true if its shells can carry another pane's variables
+# sleeps       true if its computer stops between turns, so that it has to wait for
+#              messages within one
 #
 # [agent.setup]  what `pair setup` does for it. Paths are in `home` unless they
 #                start with ~
@@ -111,8 +113,10 @@ name = "Grok Bot"
 session_env = "CURSOR_CONVERSATION_ID"
 folders = ["~/agent-data/workflows", "~/agent-data/agents"]
 wake = "exit"
-# The notice that wakes it names the file with the output, and does not show it.
-listen = "Start `{command}` in the background with your shell tool (block_until_ms: 0), and do not wait for it: end your turn when you have nothing else to do. It ends when {partner} writes, which wakes you with the path of its output file. Read that file for the message, then start the command again for the next one."
+# Its computer is paused soon after the last bot's turn ends, and a paused
+# computer notices no message. A turn that waits keeps it running.
+sleeps = true
+listen = "Start `{command}` in the background with your shell tool (block_until_ms: 0). It ends when {partner} writes. Stay in this turn and wait for it with your await-shell tool (block_until_ms: 750000), again each time that runs out: your computer sleeps between turns, and then no message can wake you. When it ends, read its output file for the message, deal with it, start the command again and wait again."
 
 # What it may run without asking is set in its app, not in a file.
 [agent.setup]

@@ -32,6 +32,9 @@ pub struct Agent {
     listen: Option<String>,
     #[serde(default)]
     shared_shell: bool,
+    /// It hears nothing between turns, so it waits within one.
+    #[serde(default)]
+    pub sleeps: bool,
     pub setup: Option<Setup>,
 }
 
@@ -100,6 +103,7 @@ impl Agent {
             push: vec![],
             listen: None,
             shared_shell: false,
+            sleeps: false,
             setup: None,
         }
     }

@@ -1289,9 +1289,12 @@ fn existing(handle: &str, action: Action<'_>) -> Result {
         }
         if timed_out {
             if matches!(action, Action::Receive) {
-                out!(
-                    "Nothing new from the other side. Receive again, or end your turn and let the watch tell you."
-                );
+                let next = if crate::agents::of_member(&owner.0)?.sleeps {
+                    "wait for the watch in this turn"
+                } else {
+                    "end your turn and let the watch tell you"
+                };
+                out!("Nothing new from the other side. Receive again, or {next}.");
             } else {
                 out!("Wait timed out. Keep this handle and wait again.");
             }
