@@ -173,17 +173,26 @@ fn interrupted_resume_does_not_poison_a_later_attempt() {
 
 // Stop only the child we spawned, and never leave it holding the snapshot
 // lock. The test can now stage two commands at exactly the same boundary.
+// Do not hold the lock meanwhile: macOS gives it to a child that was waiting
+// for it even after that child has stopped, and every later command hangs.
 pub(super) fn suspend(screen: &Screen, w: &World, id: &str) {
-    let lock = File::open(w.state().join("remote").join(id).join("lock")).unwrap();
-    lock.lock().unwrap();
+    let path = w.state().join("remote").join(id).join("lock");
     let pid = screen.owner.child.id() as libc::pid_t;
-    let mut status = 0;
-    // SAFETY: unreaped child, valid status pointer, wait for its stop event.
-    unsafe {
-        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
-        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
-    }
-    assert!(libc::WIFSTOPPED(status));
+    wait(|| {
+        let mut status = 0;
+        // SAFETY: unreaped child, valid status pointer, wait for its stop event.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        assert!(libc::WIFSTOPPED(status));
+        let free = File::open(&path).unwrap().try_lock().is_ok();
+        if !free {
+            // It stopped inside an update. Let it finish and try again.
+            resume(screen);
+        }
+        free
+    });
 }
 
 pub(super) fn resume(screen: &Screen) {
