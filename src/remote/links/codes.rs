@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const INVALID: &str = "invalid session code response from the relay";
 const WAITING: &str = "already waiting for a guest. This session cannot join its own room";
 const SIGN_IN: &str =
-    "session codes require sign-in. Your user runs pair remote login in their own terminal";
+    "session codes require sign-in. Your user runs pair remote login in their own terminal on this computer. Without that, they can ask the other agent to run pair remote share and paste its line here";
 const ALPHABET: &[u8] = b"BCDFGHJKMNPQRSTVWXZ23456789";
 
 fn normalize(input: &str) -> Result<String> {

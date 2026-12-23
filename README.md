@@ -155,7 +155,12 @@ origin you trust independently. Never take it from an invitation.
 Without an argument, login uses `~/.config/pair/links.json` first and
 then the default compiled into the build with `PAIR_LINK_ORIGIN`.
 Relays without accounts still use starter profiles from the operator.
-Guests can usually join without one.
+Guests can usually join without one. So on a computer that isn't signed
+in, an agent can still join: start the session from one that is, and paste
+its line. For Grok Bot, the terminal is on the bot's computer. Ask the bot
+to open its computer for you, take control, pick Terminal in the top panel
+and run the login there. You can open the printed address in the browser
+on your own computer.
 
 You or your agent can run `pair remote whoami` to check the saved account
 and relay offline. It prints `@name · signed in to HOST` or `Not signed in`.
@@ -176,7 +181,8 @@ the relay confirmed revocation. If it didn't, revoke the device on the
 relay. Logout doesn't close existing rooms.
 
 **Using a session code.** If your relay offers session codes, create one
-on its website. Both people must be signed in to that relay. Give each
+on its website. Both computers must be signed in to that relay. If one
+isn't, use a link instead. Give each
 agent the same command, replacing the example with the eight characters
 you received. Keep sign-in codes in your own terminal.
 

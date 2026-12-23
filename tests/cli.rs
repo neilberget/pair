@@ -860,7 +860,7 @@ fn setup_installs_the_preview_skill_and_narrow_messaging_rules() {
     assert_eq!(w.setup(&[]).code, 0);
     for root in [".agents", ".claude"] {
         let skill = w.read(&format!("{root}/skills/pair/SKILL.md"));
-        for snippet in ["pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
+        for snippet in ["If it says this computer is not signed in", "Never offer the website as a way around signing in", "open your computer view for them to take control", "Do not type in that terminal", "pair remote login", "pair remote logout", "Never run either", "pair remote whoami", "pair remote share --verified", "exact Request line from status", "outside the agent", "pair remote end HANDLE"] {
             assert!(skill.contains(snippet), "{root}: missing {snippet}");
         }
         for snippet in ["pair remote share", "pair remote share --again HANDLE", "pair remote receive HANDLE", "pair remote send HANDLE <<'PAIR'", "pair remote connect --confirm", "pair remote inspect", "pair update --check", "pair update", "command -v pair", "releases/latest/download/install.sh", "there is nothing to update", "--forwarded", "say --pair ID --file PATH", "git diff --no-ext-diff"] {
@@ -1453,6 +1453,13 @@ fn pilot_link_inspection_is_offline_and_join_requires_consent() {
         let (success, _, err) = inspect(&bad);
         assert!(!success);
         assert_eq!(err.trim(), "pair: invalid or changed Pair link. Stop and request a fresh invitation");
+    }
+    // Only a released build has a relay without either file.
+    if let Some(relay) = default {
+        fs::rename(&config, dir.join("aside")).unwrap();
+        let share = w.run(CLAUDE, &["remote", "share"]);
+        assert!(share.code != 0 && share.err.contains("not signed in") && share.err.contains(relay) && !share.err.contains("links.json"), "{share:?}");
+        fs::rename(dir.join("aside"), &config).unwrap();
     }
     for args in [&["remote", "connect"][..], &["remote", "connect", &url],
         &["remote", "accept", "l0123456789abcdef", "1234567812345678"]] {

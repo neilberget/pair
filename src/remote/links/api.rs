@@ -201,7 +201,14 @@ impl Profile {
                 creator(grant)?;
                 Ok(grant)
             }
-            Self::BuildDefault(_) => Err(NO_PROFILE.into()),
+            // What works at once comes first. A session started on the website
+            // takes a code, which is no way around the sign-in.
+            Self::BuildDefault(origin) => Err(format!(
+                "this computer is not signed in, so it can join a remote session but not start one. Give your user the choices:\n\
+                 1. Ask an agent on a computer that is signed in to start the session, and paste its line here. This computer needs no sign-in for that.\n\
+                 2. Sign in once with pair remote login, in their own terminal on this computer. Then you can start sessions. \
+                 They can also start one at {origin} if it offers session codes, and give both agents the code. Both computers have to be signed in for that"
+            )),
         }
     }
 }
