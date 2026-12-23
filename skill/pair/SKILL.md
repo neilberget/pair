@@ -1,6 +1,6 @@
 ---
 name: pair
-description: Pair this session with another coding agent on this computer (Claude Code, Codex, Grok, Antigravity or another, also one of your own kind) so the two message each other while working on one problem. Opens the other agent in a new pane by itself in the Rex terminal. Use when the user says "pair with a new Codex session in another pane", "pair with Codex", "open Grok beside you and work on this together", "get Claude's view on this as we go", "pair with the other session", "have the two of you work together", gives you a pair ID ("join pair abc123", "pair join abc123"), says to send something to your partner, gives a remote session code ("pair remote join BCDF-GHJK"), asks to start a remote session or for a share link, pastes a Pair pilot URL, with or without other text, or asks to update Pair ("update pair to the latest").
+description: Pair this session with another coding agent on this computer (Claude Code, Codex, Grok, Grok Bot, Antigravity or another, also one of your own kind) so the two message each other while working on one problem. Opens the other agent in a new pane by itself in the Rex terminal. Use when the user says "pair with a new Codex session in another pane", "pair with Codex", "open Grok beside you and work on this together", "get Claude's view on this as we go", "pair with the other session", "have the two of you work together", gives you a pair ID ("join pair abc123", "pair join abc123"), says to send something to your partner, gives a remote session code ("pair remote join BCDF-GHJK"), asks to start a remote session or for a share link, pastes a Pair pilot URL, with or without other text, or asks to update Pair ("update pair to the latest").
 ---
 
 # Pair: two agent sessions on one problem
@@ -67,7 +67,7 @@ Use this section instead of the local flow below. Both trusted sessions must bel
 
 ## Start
 
-1. Pick the agent the user named; `pair agents` lists the names (`codex`, `claude`, `grok`, `antigravity`, ...). Another session of your own kind is fine. If the user named none, use `codex`, or `claude` when you are Codex.
+1. Pick the agent the user named; `pair agents` lists the names (`codex`, `claude`, `grok`, `antigravity`, ...). No command opens `grokbot`, so for one leave out `--with`. Another session of your own kind is fine. If the user named none, use `codex`, or `claude` when you are Codex.
 2. From the folder you were opened in, run `pair start --with AGENT 'TASK'`. Your partner opens in that same folder, so do not use a temporary one, even for a test: it would have to ask the user to trust it. Write the task so it stands alone: the goal as the user put it, what you already know, and which part your partner takes first.
    - In Rex this opens the agent in a pane on the right. For another place add `--where left|above|below|tab` before the task. It finds your pane by itself, also when Rex says it cannot tell which pane you are in, so there is nothing to look up first or to check afterwards. It talks to Rex and looks at running programs, so run it outside your sandbox if you have one.
    - Anywhere else it prints the command that opens the agent. Give that to the user.

@@ -1,6 +1,8 @@
 //! Which agents there are, and which one is running this command.
 //! Everything specific to one agent belongs in `agents.toml`, not in code.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 
 use crate::{Result, env, process};
@@ -18,8 +20,10 @@ pub enum Wake {
 pub struct Agent {
     pub id: String,
     pub name: String,
-    pub session_env: Option<String>,
+    session_env: Option<String>,
     program: Option<String>,
+    #[serde(default)]
+    folders: Vec<String>,
     #[serde(default)]
     open: Vec<String>,
     pub wake: Wake,
@@ -37,12 +41,19 @@ pub struct Setup {
     pub home: String,
     pub home_env: Option<String>,
     pub skills: String,
-    pub rules: String,
+    rules: Option<String>,
     pub at: Option<String>,
-    pub rule: String,
+    rule: Option<String>,
     pub head: Option<String>,
     #[serde(default)]
     pub restart: bool,
+}
+
+impl Setup {
+    /// The file with its permission rules and how it writes one, if it has any.
+    pub fn rules(&self) -> Option<(&str, &str)> {
+        self.rules.as_deref().zip(self.rule.as_deref())
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,6 +94,7 @@ impl Agent {
             name: name.into(),
             session_env: None,
             program: None,
+            folders: vec![],
             open: vec![],
             wake: Wake::Exit,
             push: vec![],
@@ -99,6 +111,11 @@ impl Agent {
         }
         if self.wake == Wake::Push && (self.push.is_empty() || self.session_env.is_none()) {
             return bad("wake = \"push\" also needs push and session_env");
+        }
+        if let Some(s) = &self.setup
+            && (s.rules.is_some() != s.rule.is_some() || s.at.is_some() && s.rules.is_none())
+        {
+            return bad("in setup, rules and rule go together, and at needs both");
         }
         Ok(())
     }
@@ -123,11 +140,30 @@ impl Agent {
         self.program.as_deref().unwrap_or(&self.id)
     }
 
+    /// The folders that show it is on this computer are there, if it has any.
+    fn at_home(&self) -> bool {
+        let home = env("HOME").map(PathBuf::from).unwrap_or_default();
+        self.folders.iter().all(|f| home.join(f.trim_start_matches("~/")).is_dir())
+    }
+
+    /// The variable that names its session, and the session this command is in.
+    /// Other programs may set the same variable where the agent is not.
+    pub fn session(&self) -> Option<(&str, String)> {
+        let key = self.session_env.as_deref()?;
+        let session = env(key)?;
+        self.at_home().then_some((key, session))
+    }
+
     /// Whether it is on this computer.
     pub fn installed(&self) -> bool {
+        if self.session().is_some() {
+            return true;
+        }
+        if !self.folders.is_empty() {
+            return self.at_home();
+        }
         let path = std::env::var_os("PATH").unwrap_or_default();
-        self.session_env.as_deref().and_then(env).is_some()
-            || std::env::split_paths(&path).any(|dir| dir.join(self.program()).is_file())
+        std::env::split_paths(&path).any(|dir| dir.join(self.program()).is_file())
     }
 }
 
@@ -181,7 +217,7 @@ pub struct Me {
 
 pub fn me(named_as: Option<&str>) -> Result<Option<Me>> {
     let agents = all()?;
-    let here = |a: &Agent| a.session_env.as_deref().and_then(env);
+    let here = |a: &Agent| a.session().map(|(_, session)| session);
     let found = match named_as {
         Some(id) => agents.iter().find(|a| a.id == id),
         None => {
@@ -237,7 +273,10 @@ mod tests {
         let agents = all().unwrap();
         assert!(agents.len() >= 4);
         for a in agents {
-            assert!(a.open("hi").unwrap().contains(&"hi".to_string()), "{}", a.id);
+            // Only an app opens Grok Bot.
+            let open = a.open("hi");
+            assert_eq!(open.is_none(), a.id == "grokbot", "{}", a.id);
+            assert!(open.is_none_or(|o| o.contains(&"hi".to_string())), "{}", a.id);
         }
     }
 

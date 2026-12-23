@@ -132,7 +132,10 @@ fn add(dry: bool, only: &[String]) -> Result {
             _ => lines.iter().for_each(|l| out!("      {l}")),
         }
     };
-    out!("Let agents run these pair commands without asking: {}\n", VERBS.join(", "));
+    let ruled = chosen.iter().any(|a| a.setup.as_ref().is_some_and(|s| s.rules().is_some()));
+    if ruled {
+        out!("Let agents run these pair commands without asking: {}\n", VERBS.join(", "));
+    }
     let mut seen = vec![];
     // Below, changes are recorded before they are made: undo copes with one
     // that never arrived, but could not know of one that was not recorded.
@@ -158,15 +161,19 @@ fn add(dry: bool, only: &[String]) -> Result {
             seen.push(same_folder);
         }
 
+        let Some((rules_file, rule)) = s.rules() else {
+            out!("  rules: none to write. {} keeps no list of allowed commands in a file", a.name);
+            continue;
+        };
         // Worked on and recorded by its real path: a link may point elsewhere by
         // the time of undo. Shown, as it may be in a dotfiles folder others use.
-        let named = resolve(&home, &s.rules)?;
+        let named = resolve(&home, rules_file)?;
         let file = real(&named)?;
         let shown = match tilde(&named) {
             n if n == tilde(&file) => n,
             n => format!("{n} -> {}", tilde(&file)),
         };
-        let rules: Vec<_> = VERBS.iter().map(|v| fill(&s.rule, &[("verb", v)])).collect();
+        let rules: Vec<_> = VERBS.iter().map(|v| fill(rule, &[("verb", v)])).collect();
         match &s.at {
             None => {
                 let quoted = Value::from(program.display().to_string()).to_string();
@@ -186,7 +193,7 @@ fn add(dry: bool, only: &[String]) -> Result {
                 }
             }
             Some(place) => {
-                let spot = Spot { list: place.clone(), toml: s.rules.ends_with(".toml") };
+                let spot = Spot { list: place.clone(), toml: rules_file.ends_with(".toml") };
                 let old = read(&file)?;
                 let plan = missing(old.as_deref(), &spot, &rules).and_then(|m| {
                     Ok((with_rules(old.as_deref(), &spot, &m, &[])?, m))
@@ -218,16 +225,18 @@ fn add(dry: bool, only: &[String]) -> Result {
                 report(&format!("rules: {shown}, in {place}"), &step, &lines);
             }
         }
-        for c in conflicts(&file, s)? {
+        for c in conflicts(&file, s.at.as_deref(), rules_file, rule)? {
             out!("  note: you also have {c}, which wins, so it may still ask or refuse");
         }
     }
-    out!(
-        "\nWith these rules an agent can, without asking you: open another agent and give it a task, and\n\
-         exchange messages with it. The other agent works under its own permissions, and what it reads may go\n\
-         to its AI provider. In a remote test, say can send text to another computer you approve.\n\
-         The rules exclude pair remote, pair more and pair setup."
-    );
+    if ruled {
+        out!(
+            "\nWith these rules an agent can, without asking you: open another agent and give it a task, and\n\
+             exchange messages with it. The other agent works under its own permissions, and what it reads may go\n\
+             to its AI provider. In a remote test, say can send text to another computer you approve.\n\
+             The rules exclude pair remote, pair more and pair setup."
+        );
+    }
     match (dry, changes) {
         (_, 0) if left == 0 => out!("\nEverything is in place."),
         (_, 0) => out!("\nNothing to change, apart from what was left alone."),
@@ -237,8 +246,17 @@ fn add(dry: bool, only: &[String]) -> Result {
             if !restart.is_empty() {
                 out!("Sessions already open in {} need a restart to notice.", restart.join(", "));
             }
-            let other = if chosen.iter().any(|a| a.id == "codex") { "Codex" } else { &chosen[0].name };
-            out!("\nTo try it, say this to an agent in a new session:\n  Pair with {other} and have it review my last commit.");
+            let opens: Vec<_> = chosen.iter().filter(|a| a.open("").is_some()).collect();
+            match opens.iter().find(|a| a.id == "codex").or(opens.first()) {
+                Some(other) => out!(
+                    "\nTo try it, say this to an agent in a new session:\n  Pair with {} and have it review my last commit.",
+                    other.name
+                ),
+                None => out!(
+                    "\nTo try it, start a pair in another session and give {} the line it prints for its partner.",
+                    chosen[0].name
+                ),
+            }
         }
     }
     Ok(())
@@ -617,9 +635,9 @@ fn edit_toml(text: &str, parent: &str, key: &str, add: &[String], drop: &[String
 }
 
 /// The user's own rules that ask about or refuse what setup allows.
-fn conflicts(file: &Path, s: &Setup) -> Result<Vec<String>> {
+fn conflicts(file: &Path, at: Option<&str>, rules_file: &str, rule: &str) -> Result<Vec<String>> {
     let mut found = vec![];
-    let Some(place) = &s.at else {
+    let Some(place) = at else {
         let entries = file.parent().and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten();
         for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rules")) {
             let text = read(&path)?.unwrap_or_default();
@@ -633,11 +651,11 @@ fn conflicts(file: &Path, s: &Setup) -> Result<Vec<String>> {
         }
         return Ok(found);
     };
-    let tool = s.rule.split('(').next().unwrap_or_default();
+    let tool = rule.split('(').next().unwrap_or_default();
     let text = read(file)?;
     for kind in ["ask", "deny"] {
         let place = place.replace("allow", kind);
-        let spot = Spot { list: place.clone(), toml: s.rules.ends_with(".toml") };
+        let spot = Spot { list: place.clone(), toml: rules_file.ends_with(".toml") };
         for rule in list(text.as_deref(), &spot).unwrap_or_default() {
             let inner = rule.strip_prefix(tool).map(|r| r.trim_matches(['(', ')']));
             if inner.is_some_and(|i| matches!(i, "" | "*") || i == "pair" || i.starts_with("pair ") || i.starts_with("pair:")) {

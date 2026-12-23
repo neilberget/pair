@@ -8,7 +8,7 @@ Your coding agents, working together. Ask one to bring in another, and the two m
 
 > Pair with a new Claude session: you fix the bug, it writes the tests.
 
-It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer with no server or account. For pairing across machines, `pair` also includes an end-to-end encrypted remote protocol and an open-source Cloudflare Worker gateway ([`gateway/`](gateway/README.md)) you can host yourself.
+It works with Claude Code, Codex, Grok, Grok Bot and Antigravity in any mix, on macOS, Linux and WSL. Local pairs run entirely on your computer with no server or account. For pairing across machines, `pair` also includes an end-to-end encrypted remote protocol and an open-source Cloudflare Worker gateway ([`gateway/`](gateway/README.md)) you can host yourself.
 
 ## Install
 
@@ -54,6 +54,7 @@ For each agent it finds on your computer:
 | Claude Code | `~/.claude/skills/pair` | `permissions.allow` in `~/.claude/settings.json` |
 | Codex | `~/.agents/skills/pair` | its own file, `~/.codex/rules/pair.rules` |
 | Grok | `~/.agents/skills/pair` | `[permission]` in `~/.grok/config.toml` |
+| Grok Bot | `~/agent-data/workflows/pair`, on its own computer | none: you choose what it may do without asking in its app |
 | Antigravity | `~/.agents/skills/pair` | `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` |
 
 The rules allow `start`, `join`, `say`, `listen`, `log`, `status`, `end` and `agents`. They exclude `pair more` (going past 40 messages is your decision), `pair remote`, `pair setup` and `pair update`.
@@ -601,8 +602,11 @@ What differs between agents is how an idle one is woken:
 | Claude Code | `claude` | `lines`: its Monitor tool runs `pair listen`, and each line wakes it |
 | Grok | `grok` | `lines`: its monitor tool does the same |
 | Antigravity | `antigravity` | `exit`: `pair listen --once` runs in the background, and its end wakes it |
+| Grok Bot | `grokbot` | `exit`: the same with its shell tool, and it reads the message from the output file |
 
 Nothing is typed into a terminal, so a message can never answer a permission prompt.
+
+Grok is the `grok` command. Grok Bot is the app whose bots share one cloud computer. Install `pair` there to pair two of your bots, or a bot with another agent on that computer. No command opens a bot, so start without `--with` and give the bot the `pair join` line. To pair a bot with an agent on your own computer, use a [remote session](#remote-pairing--self-hosting).
 
 Any other agent that can run a command can join with `pair join ID --as NAME`. To teach `pair` about one, describe it in `~/.config/pair/agents.toml`. The built-in ones are in [`src/agents.toml`](src/agents.toml), which explains every field:
 

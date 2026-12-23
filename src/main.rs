@@ -339,7 +339,12 @@ fn start(mut args: Args) -> Result {
         me.agent.name
     );
     let open = match &with {
-        Some(a) => Some(a.open(&prompt).ok_or_else(|| format!("agent `{}` has no open command", a.id))?),
+        Some(a) => Some(a.open(&prompt).ok_or_else(|| {
+            format!(
+                "{} cannot be opened with a command. Leave out --with, then ask it to run the `pair join` line",
+                a.name
+            )
+        })?),
         None => None,
     };
     let partner = with.as_ref().map_or("your partner", |a| &a.name);

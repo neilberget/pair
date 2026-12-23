@@ -25,6 +25,8 @@ const CLAUDE: &[(&str, &str)] = &[("CLAUDE_CODE_SESSION_ID", "claude-1"), ("REX_
 const CODEX: &[(&str, &str)] = &[("CODEX_THREAD_ID", "thread-1"), ("REX_BLOCK", "block:stale")];
 const GROK: &[(&str, &str)] = &[("GROK_SESSION_ID", "grok-1"), ("REX_BLOCK", "block:g")];
 const AGY: &[(&str, &str)] = &[("ANTIGRAVITY_CONVERSATION_ID", "agy-1"), ("REX_BLOCK", "block:v")];
+const BOT: &[(&str, &str)] = &[("CURSOR_CONVERSATION_ID", "bot-1")];
+const BOT_2: &[(&str, &str)] = &[("CURSOR_CONVERSATION_ID", "bot-2")];
 const PLAIN: &[(&str, &str)] = &[];
 
 impl World {
@@ -362,7 +364,7 @@ fn start_says_how_to_open_the_partner_without_rex() {
     assert!(out.contains("No pane could be opened (Error: cannot connect). To open Grok"), "{out}");
     shown(&out);
 
-    w.fails(CODEX, &["start", "--with", "nope"], "no agent `nope`. Known: codex, antigravity, grok, claude. Add others in ~/.config/pair/agents.toml");
+    w.fails(CODEX, &["start", "--with", "nope"], "no agent `nope`. Known: codex, antigravity, grok, claude, grokbot. Add others in ~/.config/pair/agents.toml");
     w.fails(CODEX, &["start", "--wat", "x"], "unknown option --wat");
     w.fails(CODEX, &["start", "--with", "grok", "--where", "up"], "--where is right, left, above, below, tab or none, not up");
 }
@@ -966,6 +968,77 @@ fn setup_shows_then_adds_then_takes_back() {
         assert!(!w.home.join(gone).exists(), "{gone}");
     }
     assert!(w.setup(&["--undo"]).out.contains("has not added anything"));
+}
+
+#[test]
+fn setup_gives_an_agent_without_a_rules_file_only_the_skill() {
+    let w = World::with_agents(&[]);
+    // One of its folders is not proof.
+    fs::create_dir_all(w.home.join("agent-data/workflows")).unwrap();
+    assert!(w.setup(&[]).err.contains("found no agent"));
+    fs::create_dir_all(w.home.join("agent-data/agents")).unwrap();
+    let skill = "agent-data/workflows/pair/SKILL.md";
+
+    let plan = w.setup(&["--dry-run"]);
+    assert_eq!(plan.code, 0, "{plan:?}");
+    assert!(plan.out.starts_with("Grok Bot\n  skill: ~/agent-data/workflows/pair/SKILL.md\n    add\n  rules: none to write."), "{}", plan.out);
+    assert!(!plan.out.contains("without asking"), "{}", plan.out);
+    assert!(!w.home.join(skill).exists());
+
+    let done = w.setup(&[]);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.out.contains("start a pair in another session and give Grok Bot the line"), "{}", done.out);
+    assert!(w.read(skill).starts_with("---\nname: pair\n"));
+    let written: Vec<_> = w.files().into_iter().map(|(f, _)| f).filter(|f| !f.contains("state/") && !f.starts_with("bin/")).collect();
+    assert_eq!(written, [skill]);
+    assert!(w.setup(&[]).out.ends_with("Everything is in place.\n"));
+
+    // Beside an agent that has rules, each gets what it can use.
+    w.script("claude", "");
+    let both = w.setup(&[]);
+    assert!(both.out.contains("without asking: start") && both.out.contains("Pair with Claude Code and have it review"), "{}", both.out);
+    assert_eq!(w.setup(&["--undo"]).code, 0);
+    assert!(!w.home.join("agent-data/workflows/pair").exists() && w.home.join("agent-data/workflows").exists());
+}
+
+#[test]
+fn bots_on_one_computer_are_told_apart() {
+    let w = World::new();
+    for folder in ["workflows", "agents"] {
+        fs::create_dir_all(w.home.join("agent-data").join(folder)).unwrap();
+    }
+    let id = w.pair(BOT, BOT_2);
+    let out = w.ok(BOT_2, &["join", &id]);
+    assert!(out.starts_with(&format!("Start `pair listen --once --pair {id}` in the background with your shell tool")), "{out}");
+    assert!(out.contains("Read that file for the message") && !out.contains("--as"), "{out}");
+    w.ok(BOT_2, &["say", "hi"]);
+    let heard = w.ok(BOT, &["listen", "--once"]);
+    assert!(heard.contains(&format!("[pair {id}: from Grok Bot 2, message 1]\nhi\n")), "{heard}");
+    w.fails(&[("CURSOR_CONVERSATION_ID", "bot-3")], &["say", "--pair", &id, "hi"], &format!("this session is not in pair {id}"));
+
+    let third = &[("CURSOR_CONVERSATION_ID", "bot-3")];
+    assert!(w.ok(third, &["remote", "prepare"]).contains("Start `pair listen --once --pair r"));
+    assert!(w.run(third, &["remote", "clean-links"]).err.contains("found CURSOR_CONVERSATION_ID"));
+    // Another agent that a bot started is the one asking.
+    w.script("ps", "echo \"$PPID 7 ?? /x/pair\"; echo '7 8 ?? /x/claude'; echo '8 1 ?? /x/node'");
+    assert!(w.ok(&[BOT[0], CLAUDE[0]], &["agents"]).lines().any(|l| l.starts_with("claude ") && l.ends_with("(you)")));
+}
+
+#[test]
+fn a_shared_variable_counts_only_where_the_agent_is() {
+    let w = World::new();
+    assert!(!w.ok(BOT, &["agents"]).contains("(you)"));
+    assert!(w.run(BOT, &["start"]).err.contains("run this from an agent's session"));
+    assert!(w.run(BOT, &["remote", "clean-links"]).err.contains("interactive terminal"));
+    // Nor does it make another agent's session ambiguous.
+    assert!(w.ok(&[BOT[0], CLAUDE[0]], &["remote", "prepare"]).contains("for Claude Code"));
+}
+
+#[test]
+fn an_agent_that_no_command_opens_is_asked_to_join() {
+    let w = World::new();
+    w.fails(CLAUDE, &["start", "--with", "grokbot", "Fix it"], "Grok Bot cannot be opened with a command. Leave out --with, then ask it to run the `pair join` line");
+    assert!(w.run(CLAUDE, &["status"]).err.contains("not in a pair"));
 }
 
 #[test]

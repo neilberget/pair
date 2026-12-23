@@ -151,9 +151,7 @@ pair more --pair ID once to allow 80 total. This does not extend the timer.";
 
 fn owner() -> Result {
     for a in agents::all()? {
-        if let Some(key) = a.session_env
-            && crate::env(&key).is_some()
-        {
+        if let Some((key, _)) = a.session() {
             return Err(format!(
                 "found {key}. Open a fresh owner terminal outside the agent"
             ));
@@ -319,9 +317,8 @@ fn show(role: Role, p: &selection::Prepared) {
 // guesses when the shell inherited more than one agent's environment.
 fn identity() -> Result<Option<Me>> {
     let matches = agents::all()?
-        .into_iter()
-        .filter_map(|a| a.session_env)
-        .filter_map(|key| crate::env(&key))
+        .iter()
+        .filter(|a| a.session().is_some())
         .count();
     if matches > 1 {
         return Err("ambiguous session. Open a fresh agent from an owner terminal".into());

@@ -6,7 +6,10 @@
 # session_env  the variable that holds the session's ID in the agent's shell
 # program      the agent's process name; tells agents apart when one was started
 #              from another's shell and inherited its variables (default: id)
-# open         the command that opens it with a first message, {prompt}
+# folders      for an agent with no program on PATH: it is on this computer when
+#              all of these folders are, and session_env counts only then
+# open         the command that opens it with a first message, {prompt}. Leave it
+#              out for an agent that only its own app can open
 #
 # wake         how a message reaches it when it is idle:
 #   "push"     pair runs the `push` command: {session}, {message}
@@ -22,7 +25,8 @@
 #   home         its settings folder, and home_env the variable that moves it
 #   skills       the folder it loads skills from
 #   rules        the file with its permission rules: .json, .toml, or a .rules
-#                file that is all pair's own
+#                file that is all pair's own. Leave out this and the rest for an
+#                agent that keeps no such file: it only gets the skill
 #   at           where in that file the list of allowed commands is
 #   rule         how it writes "allow pair {verb} with anything after it"
 #   head         a first line for a .rules file; {path} is this program, quoted
@@ -97,3 +101,20 @@ skills = "skills"
 rules = "settings.json"
 at = "permissions.allow"
 rule = "Bash(pair {verb} *)"
+
+# A bot in the Grok Bot app. All of a user's bots share one cloud computer, where
+# no program on PATH shows it. The Grok entry above is the grok command.
+[[agent]]
+id = "grokbot"
+name = "Grok Bot"
+# Not a name of its own: without the folders this may be another agent's session.
+session_env = "CURSOR_CONVERSATION_ID"
+folders = ["~/agent-data/workflows", "~/agent-data/agents"]
+wake = "exit"
+# The notice that wakes it names the file with the output, and does not show it.
+listen = "Start `{command}` in the background with your shell tool (block_until_ms: 0), and do not wait for it: end your turn when you have nothing else to do. It ends when {partner} writes, which wakes you with the path of its output file. Read that file for the message, then start the command again for the next one."
+
+# What it may run without asking is set in its app, not in a file.
+[agent.setup]
+home = "~/agent-data"
+skills = "workflows"
